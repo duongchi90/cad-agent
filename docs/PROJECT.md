@@ -76,6 +76,14 @@ portable. Calculated native cache differences require a causal read-only witness
 as in #463, rather than blanket protected-field exclusions. Missing or unrun
 evidence remains `SKIP`/`NOT RUN`, never PASS.
 
+## Marine drawing intake
+
+For a ship design, structural section, assembly sheet, or fabrication request,
+start with the [Marine drawing-reading workflow](operations/marine_drawing_intake.md)
+and the current applicable [Marine decision](https://github.com/duongchi90/cad-agent/issues/579).
+Bind project-specific drawings, instructions, and evidence in authorized private
+custody. Complete the engineering read before planning any CAD construction.
+
 ## Supported environment
 
 - Windows
