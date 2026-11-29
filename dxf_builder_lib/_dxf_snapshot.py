@@ -10,6 +10,7 @@ from itertools import chain, count
 import math
 
 from ezdxf.document import Drawing
+from ezdxf.entities import Dimension
 from ezdxf.filemanagement import dxf_stream_info
 from ezdxf.lldxf.extendedtags import ExtendedTags
 from ezdxf.lldxf.tagger import ascii_tags_loader, binary_tags_loader
@@ -76,6 +77,21 @@ def _require_unique_xdata_application(
                 handle = record.noclass.get_first_value(5, default=None)
                 raise ValueError(f"Repeated XDATA application {appid!r} on DXF record {handle!r}")
         yield from group
+
+
+def measure_dimension_geometry(entity: Dimension) -> float:
+    """Measure a scalar DIMENSION from its definition geometry."""
+    if entity.dimtype == 1:
+        # An aligned dimension spans its two WCS extension origins.
+        # The shared ezdxf linear projector defaults to angle zero.
+        first = entity.dxf.get("defpoint2")
+        second = entity.dxf.get("defpoint3")
+        if first is None or second is None:
+            return math.nan
+        distance = math.dist(first, second)
+        return distance if math.isfinite(distance) else math.nan
+    measurement = entity.get_measurement()
+    return float(measurement) if isinstance(measurement, (int, float)) and not isinstance(measurement, bool) else math.nan
 
 
 def validate_planar_lwpolyline(entity) -> None:
