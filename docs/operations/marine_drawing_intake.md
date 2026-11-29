@@ -1,10 +1,11 @@
 # Marine drawing-reading workflow
 
-Use this workflow for ship lines plans, layouts, structural design, assembly,
-and fabrication requests. The current project authority, production admission,
-and release status are recorded in [#579](https://github.com/duongchi90/cad-agent/issues/579)
-and the applicable governing records. The workflow starts with a read-only
-engineering review. Keep case evidence in authorized private custody.
+Use this workflow to read ship drawings, understand the workshop request, and
+apply relevant marine practice before planning assembly or fabrication. Keep the
+review read-only and retain case evidence in authorized private custody. Verify
+authority against the current governing records for the exact job.
+[#579](https://github.com/duongchi90/cad-agent/issues/579) governs the Marine
+case within its recorded scope.
 
 ## Establish the scope and source roles
 
@@ -14,8 +15,10 @@ engineering review. Keep case evidence in authorized private custody.
    falls outside the fabrication scope.
 2. Inventory each sheet by role, revision, units, scale, viewing direction and
    coordinate frame. Bind exact private source bytes using the existing file
-   integrity owner. Record native units, paper scale and raster calibration as
-   separate facts.
+   integrity owner and inspect that verified snapshot. When using a native
+   session, follow the current path, hash, document and session binding in the
+   native operator workflow. Rebind if a source or session changes. Record
+   native units, paper scale and raster calibration as separate facts.
 3. Find the station or interval on the labeled source grid. Resolve numbering
    origin, changes of spacing, longitudinal direction, side, CL and base plane.
    Establish the local transform for each view and confirm it in another view.
@@ -81,15 +84,26 @@ source geometry, establish installed material faces, solve adjacent interfaces,
 then derive any cut profiles, marks and presentation in scope. Plan an
 independent check for each derived relationship. Keep design geometry,
 installed fit, cut geometry, native persistence and release as separate claims.
+Use the existing CAD commands and supported owners to plan these operations.
+
+A completed read can support a plan. If execution authority for the exact
+revision and job is missing, stale or out of scope, keep CAD changes and
+fabrication on hold. Apply the separate production and release gates even
+when geometry is understood. For work governed by #579, keep CNC on HOLD until
+the separate authorized Human release decision is present.
 
 ## Record authority, exceptions and verification
 
 - **Engineering convention** tells how to interpret a member or view. A
   maritime standard can add a conditional check. Cite the edition and exact
-  clause and verify the applicable vessel, member, joint and watertight status.
+  clause. Confirm the governing flag, class or contractual basis where relevant
+  and verify the vessel, member, joint and watertight conditions before applying
+  the clause. Record applicability as unresolved when its basis is uncertain.
 - **Vessel fact** comes from the identified design revision and applicable local
   drawing. **Workshop direction** governs the documented job scope. Record
-  any current user-confirmed choice with its scope.
+  any current user-confirmed choice with its scope and authority. Verify any
+  authorized design exception against the controlling revision and governing
+  requirement. Keep conflicts unresolved until that authority is established.
 - **Observed implementation** is a measurement from the engineer's drawing.
   Keep the inference about its purpose and construction order separate from
   the observation. Keep the completed CAD and derived answer geometry out of
@@ -104,17 +118,22 @@ routed by [#574](https://github.com/duongchi90/cad-agent/pull/574),
 [#575](https://github.com/duongchi90/cad-agent/pull/575),
 [#576](https://github.com/duongchi90/cad-agent/pull/576), and
 [#577](https://github.com/duongchi90/cad-agent/pull/577). Check draft disposition,
-source rights, and rule semantics before reusing material. Retain the engineering
-reasoning and evidence state alongside any geometry or test result.
+source rights, and rule semantics before reusing material. Draft guidance is
+research evidence. Retain the engineering reasoning and evidence state alongside
+any geometry or test result.
 
 ## Check recovery in a fresh session
 
 Start at `AGENTS.md` and `docs/PROJECT.md`. Supply the bounded design and
 workshop task while holding out old chat, the completed CAD and prior conclusions.
-Before comparison, record the views used, station and class, functions and
+Record the inputs and regions made available before the answer is frozen.
+Check mixed-role and derived inputs for answer evidence. Before comparison,
+record the views used, station and class, functions and
 neighbors, at least one measured value and its source, a marking or material
 face, and an unresolved condition. Compare the frozen explanation against an
 independently held source audit. Include a wrong-view or mismatched-function
 control and report whether the session rejects it. Record the exact repository
-revision and report local-candidate recovery separately from recovery on
-canonical main.
+revision and report local-candidate recovery separately. For canonical
+persistence acceptance follow the `AGENTS.md` completion rule: use merged
+canonical main in a fresh repository-only session and retain the policy contract
+and evidence-backed scenario checks.
