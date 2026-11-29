@@ -371,6 +371,23 @@ def test_readback_rejects_geometry_outside_approved_tolerance():
         )
 
 
+def test_readback_measures_aligned_dimension_without_rotation(tmp_path):
+    document = _doc(_line("line-1", 0, 0, 30, 40))
+    spec = NativeLinearDimensionSpec("DIM-001", "line-1", 50, "ALIGNED-001")
+    output = tmp_path / "aligned.dxf"
+    built = build_dxf(document, str(output), build_dimensions=True, dimension_specs=[spec])
+    native = ezdxf.readfile(output)
+    dimension = native.entitydb[built.dimension_handle_by_cross_validation_id["DIM-001"]]
+    dimension.dxf.dimtype = 33
+    dimension.dxf.discard("angle")
+    native.saveas(output)
+
+    review = review_dxf(built)
+
+    assert review.dimension_measurement_by_id["DIM-001"] == pytest.approx(50)
+    assert review.passed, review.dimension_mismatches
+
+
 # ===================================================== INSERT round-trip ==
 # Reviewer #1 mở rộng: round-trip kiểm tra entity INSERT (Semantic
 # Component API, semantic_components.py) — handle, block name, layer,
