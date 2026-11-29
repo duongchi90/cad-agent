@@ -7,6 +7,45 @@ authority against the current governing records for the exact job.
 [#579](https://github.com/duongchi90/cad-agent/issues/579) governs the Marine
 case within its recorded scope.
 
+## Recover relevant Marine knowledge
+
+After identifying the job, station range and component families, find
+`MARINE_HUMAN_TAUGHT_KNOWLEDGE.zip` in the approved private project handoff.
+For managed workstations, use the existing `reports/DIRECTORY_MAPPING.json`
+in the checkout's parent workspace to find the
+`Marine human-taught knowledge` entry. Resolve the path through the map
+and check the receipt and input hashes. A missing bundle leaves the
+relevant knowledge unavailable. Proceed with engineering facts independently
+supported by the design and Work Doc.
+
+Start at `00_MASTER_README.md`. In `12_KNOWLEDGE_INDEX.json`, filter the
+existing `records` by `topic` and `reuse_scope`. Read just the applicable
+sections and follow `source` back to the original evidence. Keep the
+record's `id`, `provenance`, `confidence`, `apply`, and `verify` with the
+decision. Use the drawing and datum records for view registration, component
+and fabrication records for each assembly interface, and ship-specific records
+only for the identified job, revision, system and station range. For example,
+select the appropriate vessel's marking row for a floor at a longitudinal
+girder, then compare the active Work Doc before deciding which side receives
+the thickness. Retain a conflicting row as an open issue.
+
+Treat a teaching recovered from a handoff as attributed in that handoff.
+Record the separate confidence even if the provenance says
+`HUMAN_CONFIRMED` or `HUMAN_CORRECTED`. Use `AI_INFERRED` as a question or
+method to test, and keep `UNVERIFIED` or `CONFLICTING` decisions open.
+A direct entity read establishes the measured or written value for that
+entity. Verify the feature, material face and region before using the
+value. The Work Doc's live formatting, design revision and operating
+authority still govern application. Record a new correction with its actual
+source, affected row, scope, reason and independent check in the next
+authorized revision of the existing handoff. Retain the earlier row and
+original archive so that the change can be traced.
+
+Keep the bundle and source keys in authorized private custody. This lookup
+is for ordinary intake and advisory recovery. For source-only assessment,
+screen inputs before enabling any private lookup. Follow the holdout
+procedure below for indirect answer material as well as drawings.
+
 ## Establish the scope and source roles
 
 1. Read the request and workshop instructions, including revisions, cancellations,
@@ -40,6 +79,80 @@ case within its recorded scope.
 | Machinery and local details | Engine and gearbox foundations, slopes, webs, caps, openings, sea chests and equipment interfaces. | Register plan, profile and local section to the hull. Confirm installation and workshop authority. |
 | Workshop instructions and completed implementation | Work scope, marking face, thickness direction, permitted changes, stock and sequence. | Bind each rule to its exact source and scope. Record the engineer's observed result separately from explicit instructions. |
 
+## Transfer coordinates across the lines plan
+
+Use physical coordinates `U` along ship, `X` across ship, and `Z` above the
+specified baseline. Establish view origins, scales, axes, viewing directions
+and the station schedule once for the applicable revision and region. Record
+handedness when the two halves of a body plan are drawn on opposite sides.
+Keep the distance from CL distinct from a global signed port/starboard axis.
+Record the offset table's units, zero and ordinate labels.
+
+| Detail | Projection and extraction | Independent check |
+| --- | --- | --- |
+| True station section | Intersect the defined hull with `U = U_i`. Read the shape in the body plan (`X,Z`). Its profile and plan projections use the same station, a line in each view. | Cross-check breadth and elevation at labeled ordinates. Use the native section if it is the bound source. |
+| Waterline | At a fixed `Z`, the plan (`U,X`) gives the curve and the profile gives the elevation. In the body plan intersect a horizontal guide at this `Z` with each station section. | At the same station, confirm the same half-breadth in plan, body plan and the applicable ordinate table. |
+| Buttock | At a fixed `X`, the longitudinal profile (`U,Z`) gives the curve and the plan gives the transverse offset. In the body plan intersect a vertical guide at this `X` with the section. | Confirm the same height at the station in the profile and the applicable ordinate table. |
+| Sheer, stem, stern and bilge | Read the longitudinal sheer, keel and terminal silhouettes in profile and the corresponding breadth in plan. Locate the bilge in the section or follow its explicit longitudinal rail. | Cross-check terminal limits, local branch, changes of slope and the projection of each end. A frame tick gives a location and may have no usable section. |
+| Deck camber and structural rails | At each station find the deck edge in profile and plan, then read the transverse camber in section. Use the detailed views and Work Doc to assign the rail or material face for the inner side, girder, side/deck longitudinal, bulkhead or machinery bed. | Compare at the start, end, change of region and at representative crossings. A sloping bed or a pulled-in inner side can change at each station. Keep sheer, transverse camber, plate offset and marking allowance separate. |
+
+For manual CAD transfer, use horizontal and vertical `XLINE` guides through
+exact marks. Carry the same `U` between profile and plan, and the same `Z`
+between profile and section. For plan-to-section breadth, first normalize the
+two views to common scale, orientation and known zero lines. Run a guide from
+the plan's breadth to the appropriate 45° miter line at the shared corner,
+then turn the guide by 90° into the section. With normalized aligned axes,
+the intersection on `v = u` at `v = b` is `(b,b)`, so the second guide
+transfers the same distance. Confirm side and zero with two known anchors.
+When views remain at different scales, use their verified numeric transforms.
+An inclined `XLINE` may also represent a physical diagonal cutting plane in
+the section. Confirm that role separately from the drafting miter line.
+
+Intersect real finite curves with the verified station, waterline, buttock
+or other plane. Keep separate branches if geometry turns back or a guide
+overlaps a curve. Withhold an ambiguous match, endpoint extrapolation or an
+unobservable face. Preserve accurate vector geometry and its native curve
+type. If only scattered ordinates are available, record any authorized
+approximation and check against another view or unsampled ordinates. Use a
+straight chord as a projected measure only where the source calls for it.
+
+Carry the registered station grid and longitudinal traces through the whole
+work scope. Bind each rail's region, end, continuity, marking face and stock
+once, then resolve its intersections with transverse stations. At a change of
+system or revision, recalculate the affected intersections and mates. Reuse
+the common datums and unchanged traces. An evidence gap at one intersection
+holds its dependent interfaces and cut geometry.
+
+## Organize shared data and the combined ModelSpace
+
+Register vessel-wide data once from the governing revision, then bind the
+structural zone, component family and station-specific exceptions. Put
+shared dimensions, datums, view transforms, applicable stock and marking
+rules with their source and scope in the existing case evidence. Index
+dependent stations and interfaces. When a value changes, recheck the
+affected dependents and carry forward unchanged evidence. Verify geometry
+at region boundaries and at representative interior stations before
+reusing a family rule.
+
+Read the whole ModelSpace for job context. Identify design views, station
+rows, fabrication layouts, long structures, local details, assembly sheets
+and material schedules by labels and geometric witnesses. Record local
+centerline and baseline, sheet origin, scale and orientation independently.
+A repeated sheet frame or a translated contour can identify a useful
+comparison. Determine the physical occurrence separately from the repeated
+drawing representation, using its station, orientation, material and
+thickness. The position of the design or station rows on the screen is a
+drawing-specific observation.
+
+Plan transverse and longitudinal work against the same station grid and
+material faces. Keep source design separate from derived work and maintain
+traceable guide layers across neighboring stations. Use `XLINE`, finite
+lines and native curves for cross-view references. Check actual finite
+supports before offset, trim or extend. Use join and dimensions to check
+the resulting relationship where the scope allows execution. Keep datum,
+construction, mark, installed and cut roles distinct in ModelSpace.
+Plan assembly, detail and stock views from the same bound occurrences.
+
 ## Interpret entities and dimensions
 
 Record technical roles for the relevant objects, including theoretical hull,
@@ -48,6 +161,16 @@ and illustration. Use native handle or occurrence, underlying geometry,
 labels and leaders, view boundaries, and adjacent members. Linetype, color
 and entity type can help locate evidence. A solid outline can describe an
 illustration, a material face, or a candidate cut depending on its context.
+
+Read the job's legend, material schedule and title blocks before assigning
+roles from CAD appearance. Capture layer, object color, linetype and
+lineweight, including layer, block-instance and direct overrides. Resolve
+`BYLAYER`, `BYBLOCK`, true color and nested block context when they affect
+interpretation. Use the applicable text and dimension styles to interpret
+labels and displayed values. A name or scale in a style is a lead to check
+against actual witnesses. Bind any color-to-thickness mapping to the
+documented convention and the verified role of the object. Keep nominal
+stock, written thickness and measured material geometry as separate facts.
 
 Read dimension definition points and actual measurements as well as the
 displayed string. Classify each dimension as `DRIVING`, `REFERENCE`,
@@ -124,12 +247,22 @@ any geometry or test result.
 
 ## Check recovery in a fresh session
 
-Before giving the fresh reader access, identify and record the exact inputs
-and regions for the design and workshop task. Screen mixed-role and derived
-material for answer content. Withhold any material whose source role cannot
-be established, along with old chat, completed CAD and prior conclusions.
-If answer evidence was available to the reader, or the isolation cannot be
-verified, withhold a source-only verdict and repeat with a fresh, screened set.
+Before giving a source-only reader access, identify and record the exact
+design and workshop inputs, regions and allowed knowledge. Check the
+lineage of each allowed excerpt against the held-out case. Exclude direct
+and indirect answer material, including same-case teaching distilled from
+the implementation, index summaries, locators, screenshots, oracle data
+and examples that encode the result. Keep the full private map, bundle and
+index out of the assessment context if they can expose that material. For a
+mixed CAD source, expose only independently identified design regions or
+a screened vector readback with original identities. Withhold old chat,
+completed CAD, prior conclusions and sources whose role remains unknown.
+If the reader can access held-out evidence or the isolation cannot be
+verified, classify the result as advisory and withhold a source-only verdict.
+
+Test ordinary knowledge recovery separately in a fresh session that is
+allowed to find and query the private bundle. Record the lookup route and
+the records actually selected, including confidence and case boundaries.
 
 Start at `AGENTS.md` and `docs/PROJECT.md`. Before comparison, record the
 views used, station and class, functions and
