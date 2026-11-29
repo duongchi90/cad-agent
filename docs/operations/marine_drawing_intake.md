@@ -41,9 +41,10 @@ source, affected row, scope, reason and independent check in the next
 authorized revision of the existing handoff. Retain the earlier row and
 original archive so that the change can be traced.
 
-Keep the bundle and source keys in authorized private custody. Some
-members contain worked answers and reference drawings. Exclude them from
-source-only assessments using the screening procedure below.
+Keep the bundle and source keys in authorized private custody. This lookup
+is for ordinary intake and advisory recovery. For source-only assessment,
+screen inputs before enabling any private lookup. Follow the holdout
+procedure below for indirect answer material as well as drawings.
 
 ## Establish the scope and source roles
 
@@ -122,6 +123,36 @@ system or revision, recalculate the affected intersections and mates. Reuse
 the common datums and unchanged traces. An evidence gap at one intersection
 holds its dependent interfaces and cut geometry.
 
+## Organize shared data and the combined ModelSpace
+
+Register vessel-wide data once from the governing revision, then bind the
+structural zone, component family and station-specific exceptions. Put
+shared dimensions, datums, view transforms, applicable stock and marking
+rules with their source and scope in the existing case evidence. Index
+dependent stations and interfaces. When a value changes, recheck the
+affected dependents and carry forward unchanged evidence. Verify geometry
+at region boundaries and at representative interior stations before
+reusing a family rule.
+
+Read the whole ModelSpace for job context. Identify design views, station
+rows, fabrication layouts, long structures, local details, assembly sheets
+and material schedules by labels and geometric witnesses. Record local
+centerline and baseline, sheet origin, scale and orientation independently.
+A repeated sheet frame or a translated contour can identify a useful
+comparison. Determine the physical occurrence separately from the repeated
+drawing representation, using its station, orientation, material and
+thickness. The position of the design or station rows on the screen is a
+drawing-specific observation.
+
+Plan transverse and longitudinal work against the same station grid and
+material faces. Keep source design separate from derived work and maintain
+traceable guide layers across neighboring stations. Use `XLINE`, finite
+lines and native curves for cross-view references. Check actual finite
+supports before offset, trim or extend. Use join and dimensions to check
+the resulting relationship where the scope allows execution. Keep datum,
+construction, mark, installed and cut roles distinct in ModelSpace.
+Plan assembly, detail and stock views from the same bound occurrences.
+
 ## Interpret entities and dimensions
 
 Record technical roles for the relevant objects, including theoretical hull,
@@ -130,6 +161,16 @@ and illustration. Use native handle or occurrence, underlying geometry,
 labels and leaders, view boundaries, and adjacent members. Linetype, color
 and entity type can help locate evidence. A solid outline can describe an
 illustration, a material face, or a candidate cut depending on its context.
+
+Read the job's legend, material schedule and title blocks before assigning
+roles from CAD appearance. Capture layer, object color, linetype and
+lineweight, including layer, block-instance and direct overrides. Resolve
+`BYLAYER`, `BYBLOCK`, true color and nested block context when they affect
+interpretation. Use the applicable text and dimension styles to interpret
+labels and displayed values. A name or scale in a style is a lead to check
+against actual witnesses. Bind any color-to-thickness mapping to the
+documented convention and the verified role of the object. Keep nominal
+stock, written thickness and measured material geometry as separate facts.
 
 Read dimension definition points and actual measurements as well as the
 displayed string. Classify each dimension as `DRIVING`, `REFERENCE`,
@@ -206,12 +247,22 @@ any geometry or test result.
 
 ## Check recovery in a fresh session
 
-Before giving the fresh reader access, identify and record the exact inputs
-and regions for the design and workshop task. Screen mixed-role and derived
-material for answer content. Withhold any material whose source role cannot
-be established, along with old chat, completed CAD and prior conclusions.
-If answer evidence was available to the reader, or the isolation cannot be
-verified, withhold a source-only verdict and repeat with a fresh, screened set.
+Before giving a source-only reader access, identify and record the exact
+design and workshop inputs, regions and allowed knowledge. Check the
+lineage of each allowed excerpt against the held-out case. Exclude direct
+and indirect answer material, including same-case teaching distilled from
+the implementation, index summaries, locators, screenshots, oracle data
+and examples that encode the result. Keep the full private map, bundle and
+index out of the assessment context if they can expose that material. For a
+mixed CAD source, expose only independently identified design regions or
+a screened vector readback with original identities. Withhold old chat,
+completed CAD, prior conclusions and sources whose role remains unknown.
+If the reader can access held-out evidence or the isolation cannot be
+verified, classify the result as advisory and withhold a source-only verdict.
+
+Test ordinary knowledge recovery separately in a fresh session that is
+allowed to find and query the private bundle. Record the lookup route and
+the records actually selected, including confidence and case boundaries.
 
 Start at `AGENTS.md` and `docs/PROJECT.md`. Before comparison, record the
 views used, station and class, functions and
