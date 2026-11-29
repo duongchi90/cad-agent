@@ -124,11 +124,15 @@ any geometry or test result.
 
 ## Check recovery in a fresh session
 
-Start at `AGENTS.md` and `docs/PROJECT.md`. Supply the bounded design and
-workshop task while holding out old chat, the completed CAD and prior conclusions.
-Record the inputs and regions made available before the answer is frozen.
-Check mixed-role and derived inputs for answer evidence. Before comparison,
-record the views used, station and class, functions and
+Before giving the fresh reader access, identify and record the exact inputs
+and regions for the design and workshop task. Screen mixed-role and derived
+material for answer content. Withhold any material whose source role cannot
+be established, along with old chat, completed CAD and prior conclusions.
+If answer evidence was available to the reader, or the isolation cannot be
+verified, withhold a source-only verdict and repeat with a fresh, screened set.
+
+Start at `AGENTS.md` and `docs/PROJECT.md`. Before comparison, record the
+views used, station and class, functions and
 neighbors, at least one measured value and its source, a marking or material
 face, and an unresolved condition. Compare the frozen explanation against an
 independently held source audit. Include a wrong-view or mismatched-function
