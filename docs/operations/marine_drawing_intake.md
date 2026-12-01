@@ -221,6 +221,13 @@ operations, independent checks, and evidence state.
 | Access, weld, drain or vent holes and slots | Identify function and member. Read which part passes, exact face and axis, actual size and retained ligament. Establish whether the material stays temporarily. | Check extent, containment or edge contact, neighbor clearance and the applicable joint clause. Measured slot width can describe the passing plate. |
 | Marking, arrows, tags, item counts and stock splits | Read reference edges, directions, side, station and actual part/occurrence. Trace stock and split instructions. | Check quantity, handing, orientation, split dimensions, retained stock and reconciliation to the assembly. |
 
+When a graphic mark branches, identify the role of each vertex before using
+it as a datum. For a T-shaped mark, the stem may lie on the station while the
+horizontal cap is centered on the two drawn faces of a crossing web. Register
+the views, measure the finite faces and cap extents, and check the relationship
+at neighboring stations and terminal exceptions. Do not infer the installed
+marking face, a cutout or a weld from that 2D alignment alone.
+
 Sequence the work by dependencies. Establish station and datums, bind the
 source geometry, establish installed material faces, solve adjacent interfaces,
 then derive any cut profiles, marks and presentation in scope. Plan an
