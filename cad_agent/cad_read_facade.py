@@ -332,15 +332,21 @@ def _project_entity_record(
     detailed: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     raw: Mapping[str, object] = index if detailed is None else detailed
-    if detailed is not None and any(
-        detailed.get(field) != index[field] for field in _BASE_FIELDS
-    ):
-        _fail("ENTITY_IDENTITY_MISMATCH")
+    if detailed is not None:
+        returned_handle = detailed.get("handle")
+        if (
+            type(returned_handle) is not str
+            or returned_handle.casefold() != index["handle"].casefold()
+            or any(detailed.get(field) != index[field] for field in ("type", "layer"))
+        ):
+            _fail("ENTITY_IDENTITY_MISMATCH")
     result: dict[str, object] = {}
     for field in projection:
         if field not in raw:
             _fail("ENTITY_FIELD_UNAVAILABLE")
-        result[field] = deepcopy(raw[field])
+        result[field] = deepcopy(
+            index["handle"] if detailed is not None and field == "handle" else raw[field]
+        )
     return result
 
 

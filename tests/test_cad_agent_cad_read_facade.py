@@ -307,6 +307,37 @@ def test_query_entities_rejects_incomplete_batch_projection() -> None:
         )
 
 
+def test_query_entities_accepts_case_insensitive_batch_handle_and_canonicalizes_it() -> None:
+    class _CaseBatchClient(_BoundFakeCadClient):
+        def entity_get_many(self, entity_ids: list[str]) -> list[dict[str, object]]:
+            return [
+                {
+                    **self._entities[entity_id],
+                    "handle": entity_id.upper(),
+                }
+                for entity_id in reversed(entity_ids)
+            ]
+
+    client = _CaseBatchClient()
+    client.preload_entity(
+        "ab12", "LINE", "SHAFT", {"start": (0.0, 0.0), "end": (100.0, 0.0)}
+    )
+    client.preload_entity(
+        "cd34", "LINE", "SHAFT", {"start": (0.0, 10.0), "end": (100.0, 10.0)}
+    )
+
+    result = _facade().query_entities(
+        client=client,
+        **_bound_kwargs(),
+        entity_type="LINE",
+        layer="SHAFT",
+        projection=("handle", "type", "layer", "start", "end"),
+        limit=2,
+    )
+
+    assert [entity["handle"] for entity in result["entities"]] == ["ab12", "cd34"]
+
+
 def test_query_rejects_stale_artifact_before_reading_entities() -> None:
     bound = _bound_kwargs()
     stale = deepcopy(bound)
