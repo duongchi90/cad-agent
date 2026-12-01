@@ -144,6 +144,16 @@ drawing representation, using its station, orientation, material and
 thickness. The position of the design or station rows on the screen is a
 drawing-specific observation.
 
+When an identified part has no polyline outline, include `REGION` and other
+native entity types in the search before declaring its contour missing. A
+`REGION` can retain an editable ACIS boundary that a polyline-only inventory
+does not show. Preserve the parent entity and original drawing; if individual
+edges are needed, `COPY` and `EXPLODE` only a disposable copy in an isolated
+working drawing. Keep the parent-to-edge mapping and curve types, then compare
+the source area, the ordered finite edges and a saved/reopened native readback.
+An extracted edge is evidence of the drawn boundary, not by itself a stock
+edge or fabrication instruction.
+
 Plan transverse and longitudinal work against the same station grid and
 material faces. Keep source design separate from derived work and maintain
 traceable guide layers across neighboring stations. Use `XLINE`, finite
@@ -161,6 +171,11 @@ and illustration. Use native handle or occurrence, underlying geometry,
 labels and leaders, view boundaries, and adjacent members. Linetype, color
 and entity type can help locate evidence. A solid outline can describe an
 illustration, a material face, or a candidate cut depending on its context.
+For a repeated part label, follow its actual arrow or leader tip in the
+registered view and test containment against the candidate closed boundary.
+Check the station interval and finite ends. A nearby matching label, a
+section symbol and a finished part outline can describe different roles or
+different occurrences; matching text alone does not bind them.
 
 Read the job's legend, material schedule and title blocks before assigning
 roles from CAD appearance. Capture layer, object color, linetype and
