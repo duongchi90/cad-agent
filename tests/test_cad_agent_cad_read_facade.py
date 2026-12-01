@@ -338,6 +338,75 @@ def test_query_entities_accepts_case_insensitive_batch_handle_and_canonicalizes_
     assert [entity["handle"] for entity in result["entities"]] == ["ab12", "cd34"]
 
 
+def test_query_entities_without_batch_capability_keeps_per_entity_path() -> None:
+    class _CountingClient(_BoundFakeCadClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entity_get_calls = 0
+
+        def entity_get(self, entity_id: str) -> dict[str, object]:
+            self.entity_get_calls += 1
+            return super().entity_get(entity_id)
+
+    client = _CountingClient()
+    client.preload_entity(
+        "10", "LINE", "SHAFT", {"start": (0.0, 0.0), "end": (100.0, 0.0)}
+    )
+    client.preload_entity(
+        "20", "LINE", "SHAFT", {"start": (0.0, 10.0), "end": (100.0, 10.0)}
+    )
+
+    _facade().query_entities(
+        client=client,
+        **_bound_kwargs(),
+        entity_type="LINE",
+        layer="SHAFT",
+        projection=("handle", "type", "layer", "start", "end"),
+        limit=2,
+    )
+
+    assert client.entity_get_calls == 2
+
+
+def test_query_entities_over_batch_bound_uses_per_entity_fallback() -> None:
+    class _OverBoundClient(_BoundFakeCadClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entity_get_calls = 0
+            self.entity_get_many_calls = 0
+
+        def entity_get(self, entity_id: str) -> dict[str, object]:
+            self.entity_get_calls += 1
+            return super().entity_get(entity_id)
+
+        def entity_get_many(self, entity_ids: list[str]) -> list[dict[str, object]]:
+            self.entity_get_many_calls += 1
+            return [dict(self._entities[entity_id]) for entity_id in entity_ids]
+
+    client = _OverBoundClient()
+    for index in range(1, 66):
+        handle = f"{index:X}"
+        client.preload_entity(
+            handle,
+            "LINE",
+            "BATCH",
+            {"start": (float(index), 0.0), "end": (float(index) + 1.0, 1.0)},
+        )
+
+    result = _facade().query_entities(
+        client=client,
+        **_bound_kwargs(),
+        entity_type="LINE",
+        layer="BATCH",
+        projection=("handle", "type", "layer", "start", "end"),
+        limit=65,
+    )
+
+    assert result["returned_count"] == 65
+    assert client.entity_get_many_calls == 0
+    assert client.entity_get_calls == 65
+
+
 def test_query_rejects_stale_artifact_before_reading_entities() -> None:
     bound = _bound_kwargs()
     stale = deepcopy(bound)
