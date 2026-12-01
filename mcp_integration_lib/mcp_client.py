@@ -13,7 +13,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Protocol
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence
 
 
 class MCPTimeoutError(RuntimeError):
@@ -158,6 +158,7 @@ _FILE_IPC_ALLOWED_COMMANDS = frozenset({
     "block-get-attributes",
     "block-update-attribute",
     "entity-get",
+    "entity-get-many",
     "entity-erase",
     "create-line",
     "create-circle",
@@ -714,6 +715,29 @@ class FileIPCLiveMCPClient:
         ):
             payload["measurement"] = self._dimension_measurement(entity_id)
         return payload
+
+    def entity_get_many(self, entity_ids: Sequence[str]) -> List[Dict[str, Any]]:
+        if (
+            isinstance(entity_ids, (str, bytes))
+            or not isinstance(entity_ids, Sequence)
+            or not entity_ids
+            or len(entity_ids) > 64
+            or any(
+                not isinstance(entity_id, str)
+                or re.fullmatch(r"[0-9A-Fa-f]+", entity_id) is None
+                for entity_id in entity_ids
+            )
+        ):
+            raise ValueError("entity_ids must contain 1 to 64 hexadecimal handles")
+        payload = self._dispatch(
+            "entity-get-many", {"entity_ids": list(entity_ids)}
+        )
+        entities = payload.get("entities")
+        if not isinstance(entities, list) or any(
+            not isinstance(entity, dict) for entity in entities
+        ):
+            raise MCPToolError("IPC_RESULT_INVALID")
+        return entities
 
     def _dimension_measurement(self, entity_id: str) -> float:
         if not re.fullmatch(r"[0-9A-Fa-f]+", entity_id):

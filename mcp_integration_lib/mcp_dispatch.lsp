@@ -1086,6 +1086,39 @@
   )
 )
 
+(defun mcp-op-entity-get-many (params / entity-ids entities entity-id ename)
+  (setq entity-ids (mcp-param params "entity_ids")
+        entities nil)
+  (if
+    (and
+      (mcp-json-array-p entity-ids)
+      (> (length (cdr entity-ids)) 0)
+      (<= (length (cdr entity-ids)) 64)
+    )
+    (progn
+      (foreach entity-id (cdr entity-ids)
+        (if (and (= (type entity-id) 'STR) (mcp-valid-handle-p entity-id))
+          (progn
+            (setq ename (mcp-entity-from-handle entity-id))
+            (if ename
+              (setq entities
+                (cons
+                  (mcp-op-entity-get
+                    (mcp-object (list (cons "entity_id" entity-id)))
+                  )
+                  entities
+                )
+              )
+            )
+          )
+        )
+      )
+      (mcp-object (list (cons "entities" (mcp-array (reverse entities)))))
+    )
+    (mcp-object nil)
+  )
+)
+
 (defun mcp-op-entity-erase (params / ename object)
   (setq ename (mcp-entity-from-handle (mcp-param params "entity_id")))
   (if ename
@@ -1196,6 +1229,7 @@
     ((= operation "block-get-attributes") (vl-catch-all-apply 'mcp-op-block-get-attributes (list params)))
     ((= operation "block-update-attribute") (vl-catch-all-apply 'mcp-op-block-update-attribute (list params)))
     ((= operation "entity-get") (vl-catch-all-apply 'mcp-op-entity-get (list params)))
+    ((= operation "entity-get-many") (vl-catch-all-apply 'mcp-op-entity-get-many (list params)))
     ((= operation "entity-erase") (vl-catch-all-apply 'mcp-op-entity-erase (list params)))
     ((= operation "create-line") (vl-catch-all-apply 'mcp-op-create-line (list params)))
     ((= operation "create-circle") (vl-catch-all-apply 'mcp-op-create-circle (list params)))

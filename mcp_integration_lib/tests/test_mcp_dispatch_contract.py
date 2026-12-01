@@ -33,6 +33,7 @@ EXPECTED_FILE_IPC_COMMANDS = {
     "block-get-attributes",
     "block-update-attribute",
     "entity-get",
+    "entity-get-many",
     "entity-erase",
     "create-line",
     "create-circle",
@@ -310,6 +311,48 @@ def test_file_ipc_dispatch_binds_request_filename_payload_and_result_identity(tm
     assert observed["claim"]
     assert not list(tmp_path.glob("autocad_mcp_cmd_*.json"))
     assert not list(tmp_path.glob("autocad_mcp_result_*.json"))
+
+
+def test_file_ipc_entity_get_many_dispatches_one_bounded_claim_bound_request(
+    tmp_path: Path,
+) -> None:
+    observed: dict[str, object] = {}
+
+    def trigger() -> None:
+        request_path = next(tmp_path.glob("autocad_mcp_cmd_*.json"))
+        request = json.loads(request_path.read_text(encoding="utf-8"))
+        observed["command"] = request["command"]
+        observed["entity_ids"] = request["params"]["entity_ids"]
+        result_path = tmp_path / f"autocad_mcp_result_{request['request_id']}.json"
+        result_path.write_text(
+            json.dumps(
+                {
+                    "request_id": request["request_id"],
+                    "claim": request["claim"],
+                    "ok": True,
+                    "payload": {
+                        "entities": [
+                            {"handle": "20", "type": "LINE", "layer": "0"},
+                            {"handle": "10", "type": "LINE", "layer": "0"},
+                        ]
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    client = FileIPCLiveMCPClient(
+        ipc_dir=str(tmp_path),
+        trigger=trigger,
+        legacy_fixture_mode=False,
+        timeout_s=0.2,
+        poll_interval_s=0.001,
+    )
+    assert client.entity_get_many(["10", "20"]) == [
+        {"handle": "20", "type": "LINE", "layer": "0"},
+        {"handle": "10", "type": "LINE", "layer": "0"},
+    ]
+    assert observed == {"command": "entity-get-many", "entity_ids": ["10", "20"]}
 
 
 def test_file_ipc_dispatch_exposes_privacy_safe_terminal_exchange_evidence(

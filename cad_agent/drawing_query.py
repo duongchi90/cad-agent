@@ -686,30 +686,65 @@ def query_entities(
         normalized_query, sealed_registry
     )
     entities: list[dict[str, object]] = []
-    for handle in handles:
+    batch_reader = getattr(client, "entity_get_many", None)
+    if handles and callable(batch_reader):
         try:
-            raw = client.entity_get(handle)
-        except KeyError as error:
-            if handle.casefold() in registry_bound:
-                raise DrawingQueryError("REGISTRY_ENTITY_BINDING_NOT_OBSERVED") from error
-            entities.append({"handle": handle, "status": "NOT_FOUND"})
-            continue
+            raw_entities = batch_reader(handles)
         except Exception as error:
             raise DrawingQueryError("ENTITY_GET_FAILED") from error
-        if not isinstance(raw, Mapping):
-            if handle.casefold() in registry_bound:
-                _fail("REGISTRY_ENTITY_BINDING_NOT_OBSERVED")
+        if not isinstance(raw_entities, list):
             _fail("ENTITY_GET_INVALID")
-        membership = memberships.get(handle.casefold(), {"components": [], "views": []})
-        entities.append(
-            _entity_record(
-                raw,
-                handle,
-                normalized_query["detail"],
-                membership["components"],
-                membership["views"],
+        by_handle: dict[str, Mapping[str, object]] = {}
+        requested_keys = {handle.casefold() for handle in handles}
+        for raw in raw_entities:
+            if not isinstance(raw, Mapping) or type(raw.get("handle")) is not str:
+                _fail("ENTITY_IDENTITY_MISMATCH")
+            key = raw["handle"].casefold()
+            if key not in requested_keys or key in by_handle:
+                _fail("ENTITY_IDENTITY_MISMATCH")
+            by_handle[key] = raw
+        for handle in handles:
+            raw = by_handle.get(handle.casefold())
+            if raw is None:
+                if handle.casefold() in registry_bound:
+                    _fail("REGISTRY_ENTITY_BINDING_NOT_OBSERVED")
+                entities.append({"handle": handle, "status": "NOT_FOUND"})
+                continue
+            membership = memberships.get(handle.casefold(), {"components": [], "views": []})
+            entities.append(
+                _entity_record(
+                    raw,
+                    handle,
+                    normalized_query["detail"],
+                    membership["components"],
+                    membership["views"],
+                )
             )
-        )
+    else:
+        for handle in handles:
+            try:
+                raw = client.entity_get(handle)
+            except KeyError as error:
+                if handle.casefold() in registry_bound:
+                    raise DrawingQueryError("REGISTRY_ENTITY_BINDING_NOT_OBSERVED") from error
+                entities.append({"handle": handle, "status": "NOT_FOUND"})
+                continue
+            except Exception as error:
+                raise DrawingQueryError("ENTITY_GET_FAILED") from error
+            if not isinstance(raw, Mapping):
+                if handle.casefold() in registry_bound:
+                    _fail("REGISTRY_ENTITY_BINDING_NOT_OBSERVED")
+                _fail("ENTITY_GET_INVALID")
+            membership = memberships.get(handle.casefold(), {"components": [], "views": []})
+            entities.append(
+                _entity_record(
+                    raw,
+                    handle,
+                    normalized_query["detail"],
+                    membership["components"],
+                    membership["views"],
+                )
+            )
     _live_session(client, expected_path)
     payload = {
         "schema_version": ENTITY_QUERY_RESULT_SCHEMA_VERSION,
