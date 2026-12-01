@@ -17,6 +17,7 @@ CAD_READ_FACADE_SCHEMA_VERSION = "cad-read-facade-1.0"
 MAX_QUERY_RESULT_COUNT = 100
 MAX_QUERY_RESULT_BYTES = 64 * 1024
 MAX_SUMMARY_SAMPLE_COUNT = 20
+MAX_BATCH_ENTITY_COUNT = 64
 
 _BASE_FIELDS = frozenset({"handle", "type", "layer"})
 _GEOMETRY_FIELDS = frozenset(
@@ -325,13 +326,30 @@ def _read_entity_index(
     return entities
 
 
+def _project_entity_record(
+    index: Mapping[str, str],
+    projection: Sequence[str],
+    detailed: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    raw: Mapping[str, object] = index if detailed is None else detailed
+    if detailed is not None and any(
+        detailed.get(field) != index[field] for field in _BASE_FIELDS
+    ):
+        _fail("ENTITY_IDENTITY_MISMATCH")
+    result: dict[str, object] = {}
+    for field in projection:
+        if field not in raw:
+            _fail("ENTITY_FIELD_UNAVAILABLE")
+        result[field] = deepcopy(raw[field])
+    return result
+
+
 def _project_entity(
     client: CadReadClient,
     index: Mapping[str, str],
     projection: Sequence[str],
     expected_path: str,
 ) -> dict[str, object]:
-    raw: Mapping[str, object] = index
     if any(field not in _BASE_FIELDS for field in projection):
         _validate_client_drawing(client, expected_path)
         try:
@@ -340,16 +358,52 @@ def _project_entity(
             raise CadReadFacadeError("ENTITY_GET_FAILED") from error
         if not isinstance(detailed, Mapping):
             _fail("ENTITY_GET_INVALID")
-        if any(detailed.get(field) != index[field] for field in _BASE_FIELDS):
-            _fail("ENTITY_IDENTITY_MISMATCH")
         _validate_client_drawing(client, expected_path)
-        raw = detailed
-    result: dict[str, object] = {}
-    for field in projection:
-        if field not in raw:
-            _fail("ENTITY_FIELD_UNAVAILABLE")
-        result[field] = deepcopy(raw[field])
-    return result
+        return _project_entity_record(index, projection, detailed)
+    return _project_entity_record(index, projection)
+
+
+def _project_entity_batch(
+    client: CadReadClient,
+    selected: Sequence[Mapping[str, str]],
+    projection: Sequence[str],
+    expected_path: str,
+) -> list[dict[str, object]] | None:
+    batch_reader = getattr(client, "entity_get_many", None)
+    if (
+        not callable(batch_reader)
+        or not selected
+        or len(selected) > MAX_BATCH_ENTITY_COUNT
+        or all(field in _BASE_FIELDS for field in projection)
+    ):
+        return None
+    _validate_client_drawing(client, expected_path)
+    try:
+        raw_entities = batch_reader([item["handle"] for item in selected])
+    except Exception as error:
+        raise CadReadFacadeError("ENTITY_GET_FAILED") from error
+    _validate_client_drawing(client, expected_path)
+    if not isinstance(raw_entities, list):
+        _fail("ENTITY_GET_INVALID")
+    selected_by_handle = {item["handle"].casefold(): item for item in selected}
+    detailed_by_handle: dict[str, Mapping[str, object]] = {}
+    for raw in raw_entities:
+        if not isinstance(raw, Mapping) or type(raw.get("handle")) is not str:
+            _fail("ENTITY_IDENTITY_MISMATCH")
+        key = raw["handle"].casefold()
+        if key not in selected_by_handle or key in detailed_by_handle:
+            _fail("ENTITY_IDENTITY_MISMATCH")
+        detailed_by_handle[key] = raw
+    if set(detailed_by_handle) != set(selected_by_handle):
+        _fail("ENTITY_GET_INVALID")
+    return [
+        _project_entity_record(
+            item,
+            projection,
+            detailed_by_handle[item["handle"].casefold()],
+        )
+        for item in selected
+    ]
 
 
 def _finish_result(payload: dict[str, object]) -> dict[str, object]:
@@ -465,6 +519,19 @@ def query_entities(
         and (normalized_layer is None or item["layer"] == normalized_layer)
     ]
     selected = matches[:normalized_limit]
+    projected_entities = _project_entity_batch(
+        client,
+        selected,
+        normalized_projection,
+        binding["drawing_path"],
+    )
+    if projected_entities is None:
+        projected_entities = [
+            _project_entity(
+                client, entity, normalized_projection, binding["drawing_path"]
+            )
+            for entity in selected
+        ]
     payload = {
         "schema_version": CAD_READ_FACADE_SCHEMA_VERSION,
         "operation": "query_entities",
@@ -475,12 +542,7 @@ def query_entities(
         "total_count": len(matches),
         "returned_count": len(selected),
         "truncated": len(matches) > normalized_limit,
-        "entities": [
-            _project_entity(
-                client, entity, normalized_projection, binding["drawing_path"]
-            )
-            for entity in selected
-        ],
+        "entities": projected_entities,
     }
     return _finish_bound_result(
         client=client,

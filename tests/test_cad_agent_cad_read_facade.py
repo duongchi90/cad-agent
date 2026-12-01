@@ -245,6 +245,68 @@ def test_query_entities_filters_projects_and_bounds_results() -> None:
     assert result["projection"] == ["handle", "type", "layer", "start", "end"]
 
 
+def test_query_entities_uses_optional_batch_projection_in_canonical_order() -> None:
+    class _BatchClient(_BoundFakeCadClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entity_get_many_calls: list[list[str]] = []
+            self.entity_get_calls = 0
+
+        def entity_get(self, entity_id: str) -> dict[str, object]:
+            self.entity_get_calls += 1
+            return super().entity_get(entity_id)
+
+        def entity_get_many(self, entity_ids: list[str]) -> list[dict[str, object]]:
+            self.entity_get_many_calls.append(list(entity_ids))
+            return [dict(self._entities[entity_id]) for entity_id in reversed(entity_ids)]
+
+    client = _BatchClient()
+    client.preload_entity(
+        "10", "LINE", "SHAFT", {"start": (0.0, 0.0), "end": (100.0, 0.0)}
+    )
+    client.preload_entity(
+        "20", "LINE", "SHAFT", {"start": (0.0, 10.0), "end": (100.0, 10.0)}
+    )
+
+    result = _facade().query_entities(
+        client=client,
+        **_bound_kwargs(),
+        entity_type="LINE",
+        layer="SHAFT",
+        projection=("handle", "type", "layer", "start", "end"),
+        limit=2,
+    )
+
+    assert client.entity_get_many_calls == [["10", "20"]]
+    assert client.entity_get_calls == 0
+    assert [entity["handle"] for entity in result["entities"]] == ["10", "20"]
+    assert result["returned_count"] == 2
+
+
+def test_query_entities_rejects_incomplete_batch_projection() -> None:
+    class _IncompleteBatchClient(_BoundFakeCadClient):
+        def entity_get_many(self, entity_ids: list[str]) -> list[dict[str, object]]:
+            return [dict(self._entities[entity_ids[0]])]
+
+    client = _IncompleteBatchClient()
+    client.preload_entity(
+        "10", "LINE", "SHAFT", {"start": (0.0, 0.0), "end": (100.0, 0.0)}
+    )
+    client.preload_entity(
+        "20", "LINE", "SHAFT", {"start": (0.0, 10.0), "end": (100.0, 10.0)}
+    )
+
+    with pytest.raises(_facade().CadReadFacadeError, match="ENTITY_GET_INVALID"):
+        _facade().query_entities(
+            client=client,
+            **_bound_kwargs(),
+            entity_type="LINE",
+            layer="SHAFT",
+            projection=("handle", "type", "layer", "start", "end"),
+            limit=2,
+        )
+
+
 def test_query_rejects_stale_artifact_before_reading_entities() -> None:
     bound = _bound_kwargs()
     stale = deepcopy(bound)
