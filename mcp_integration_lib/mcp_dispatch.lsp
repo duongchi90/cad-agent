@@ -1086,14 +1086,35 @@
   )
 )
 
+(defun mcp-valid-entity-id-array-p (value / entity-ids valid seen entity-id key)
+  (setq entity-ids (if (mcp-json-array-p value) (cdr value) nil)
+        valid (and entity-ids (<= (length entity-ids) 64))
+        seen nil)
+  (if valid
+    (foreach entity-id entity-ids
+      (if
+        (or
+          (not (= (type entity-id) 'STR))
+          (not (mcp-valid-handle-p entity-id))
+          (member (strcase entity-id) seen)
+        )
+        (setq valid nil)
+        (progn
+          (setq key (strcase entity-id))
+          (setq seen (cons key seen))
+        )
+      )
+    )
+  )
+  valid
+)
+
 (defun mcp-op-entity-get-many (params / entity-ids entities entity-id ename)
   (setq entity-ids (mcp-param params "entity_ids")
         entities nil)
   (if
     (and
-      (mcp-json-array-p entity-ids)
-      (> (length (cdr entity-ids)) 0)
-      (<= (length (cdr entity-ids)) 64)
+      (mcp-valid-entity-id-array-p entity-ids)
     )
     (progn
       (foreach entity-id (cdr entity-ids)

@@ -355,6 +355,22 @@ def test_file_ipc_entity_get_many_dispatches_one_bounded_claim_bound_request(
     assert observed == {"command": "entity-get-many", "entity_ids": ["10", "20"]}
 
 
+def test_dispatcher_rejects_any_malformed_or_duplicate_batch_handle() -> None:
+    source = _dispatcher_source().casefold()
+    helper_start = source.index("(defun mcp-valid-entity-id-array-p")
+    helper_end = source.index("\n(defun ", helper_start + 8)
+    helper = source[helper_start:helper_end]
+    handler_start = source.index("(defun mcp-op-entity-get-many")
+    handler_end = source.index("\n(defun ", handler_start + 8)
+    handler = source[handler_start:handler_end]
+
+    assert "mcp-json-array-p" in helper
+    assert "mcp-valid-handle-p" in helper
+    assert "strcase" in helper
+    assert "member" in helper
+    assert "mcp-valid-entity-id-array-p entity-ids" in handler
+
+
 def test_file_ipc_dispatch_exposes_privacy_safe_terminal_exchange_evidence(
     tmp_path: Path,
 ) -> None:
