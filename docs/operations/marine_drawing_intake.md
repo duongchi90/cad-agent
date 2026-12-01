@@ -153,6 +153,10 @@ working drawing. Keep the parent-to-edge mapping and curve types, then compare
 the source area, the ordered finite edges and a saved/reopened native readback.
 An extracted edge is evidence of the drawn boundary, not by itself a stock
 edge or fabrication instruction.
+When reading a DXF, confirm a suspected `REGION` with native entity identity
+or raw DXF `0/REGION` tags before concluding that it is absent. A streaming
+DXF iterator can omit unsupported ACIS entities while those records remain
+in the file. Raw tags identify the parent; they do not decode its boundary.
 
 Plan transverse and longitudinal work against the same station grid and
 material faces. Keep source design separate from derived work and maintain
