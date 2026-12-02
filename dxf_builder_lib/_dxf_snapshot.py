@@ -39,6 +39,23 @@ def _observe_repeated_style_records(
             in_style_table = False
         elif in_style_table and marker == "STYLE":
             record = ExtendedTags(group)
+            flag_values = {
+                tag.value
+                for subclass in record.subclasses
+                for tag in subclass
+                if tag.code == 70
+            }
+            if len(flag_values) > 1:
+                handle = record.noclass.get_first_value(5, default=None)
+                if handle is None:
+                    # R12 STYLE records may omit the handle.
+                    name = next(
+                        (tag.value for subclass in record.subclasses for tag in subclass if tag.code == 2),
+                        "",
+                    )
+                    repeated_style_records.add(("flags", make_table_key(name)))
+                else:
+                    repeated_style_records.add(("flags", handle))
             if sum(application[0] == (1001, "ACAD") for application in record.xdata) > 1:
                 handle = record.noclass.get_first_value(5, default=None)
                 if handle is None:
