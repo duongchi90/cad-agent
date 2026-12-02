@@ -198,6 +198,15 @@ revision, view registration, geometric extent, witness points, material-face
 offset, scale and rounding. Attribute every competing reading to its source.
 Leave a dependent feature unresolved when its dimensions still conflict.
 
+Check the native entity class before interpreting the DXF dimension subtype.
+For an arc-length dimension (`ARC_DIMENSION`), bind the extension origins and
+the intended finite sweep to the source arc or bulged segment. Compute the
+length on that source curve. A generic angular reader can return the included
+angle for this entity class. Record the geometric length, the cached DXF
+measurement (group 42), the effective `DIMLFAC` and the displayed string
+separately. Check the scale and rounding against the bound geometry. Leave
+the dimension unresolved when its source curve or measured sweep is ambiguous.
+
 ## Identify components and plan construction
 
 For each component record the name and purpose, why it appears on this
