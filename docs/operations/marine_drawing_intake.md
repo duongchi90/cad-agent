@@ -229,13 +229,14 @@ at neighboring stations and terminal exceptions. Do not infer the installed
 marking face, a cutout or a weld from that 2D alignment alone.
 
 At a member end contacting a T-section, register the local section and locate
-both drawn web faces. Match the member's finite vertical contact, bevel and
-underside edge against each face. Record the contacted face for each occurrence,
-with centerline and opposite-face distances as controls. Repeat the check at
-neighboring stations because the contacted face can change with the member and
-end. This establishes a local 2D contact. Bind the installed marking and
-material faces, thickness direction, joint and cut boundary to their own
-source witnesses before using them in construction.
+both drawn web faces. Check which finite face overlaps the member's contact
+edge. Where the drawing shows a bevel or contact along the flange underside,
+check the adjoining edges and endpoints as well. Record the contacted face for
+each occurrence, with centerline and opposite-face distances as controls.
+Check nearby occurrences to detect a change of contact face. This establishes
+a local 2D contact. Bind the installed marking and material faces, thickness
+direction, joint and cut boundary to their own source witnesses before using
+them in construction.
 
 Sequence the work by dependencies. Establish station and datums, bind the
 source geometry, establish installed material faces, solve adjacent interfaces,
