@@ -196,6 +196,13 @@ def test_dimension_source_uses_stored_tags_and_style_provenance() -> None:
     assert '"DXF_DEFAULT"' in source
 
 
+def test_dimension_source_converts_only_numeric_group_50() -> None:
+    source = _dispatcher_source()
+    dim = source[source.index("(defun mcp-dim-source"):source.index("(defun mcp-op-entity-get (")]
+    assert "(cdr (assoc 50 data))" in dim
+    assert '(cons "rotation_deg" (if (numberp angle) (mcp-angle-degrees angle)))' in dim
+
+
 def test_dispatcher_serializes_real_numbers_with_round_trip_precision() -> None:
     source = _dispatcher_source()
     helper_start = source.index("(defun mcp-json-normalize-real-text")
