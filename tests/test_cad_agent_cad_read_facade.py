@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from hashlib import sha256
 import importlib.util
 from importlib import import_module
+import math
+import os
 from pathlib import Path
 
 import pytest
@@ -26,11 +29,16 @@ def _facade():
         raise AssertionError("Phase 1 CAD read facade is not implemented") from error
 
 
-def _candidate_fixtures() -> dict[str, object]:
+def _candidate_fixtures(artifact_bytes: bytes | None = None) -> dict[str, object]:
     spec = importlib.util.spec_from_file_location("phase1_candidate_fixtures", _FIXTURE_MODULE)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    if artifact_bytes is not None:
+        original = module._artifact_bytes
+        module._artifact_bytes = lambda tag: (
+            artifact_bytes if tag == "r3-candidate-child" else original(tag)
+        )
     material = module._accepted_r3_material()
     candidate = build_candidate_revision(**module._valid_args(material=material))
     state = build_candidate_revision_state(
@@ -135,6 +143,185 @@ def _bound_kwargs() -> dict[str, object]:
     fixtures.pop("candidate")
     fixtures["drawing_path"] = _DRAWING_PATH
     return fixtures
+
+
+def _dimension_source() -> dict[str, object]:
+    return {
+        "dimtype_raw": 32,
+        "text_override_raw": "200",
+        "dimension_style_name": "Standard",
+        "definition_point_2_wcs": [0.0, 0.0, 0.0],
+        "definition_point_3_wcs": [220.0, 0.0, 0.0],
+        "rotation_deg": 0.0,
+        "extrusion": [0.0, 0.0, 1.0],
+        "extrusion_source": "DXF_DEFAULT",
+        "cached_measurement_raw": 220.0,
+        "dimlfac_effective": 1.0,
+        "dimlfac_source": "DXF_DEFAULT",
+    }
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_query_dimension_source_keeps_override_separate_from_cache(batch: bool) -> None:
+    class Client(_BoundFakeCadClient):
+        def entity_get_many(self, handles: list[str]) -> list[dict[str, object]]:
+            return [self.entity_get(handle) for handle in handles]
+
+    client = Client() if batch else _BoundFakeCadClient()
+    client.preload_entity("40", "DIMENSION", "0", {
+        "dimension_source": _dimension_source(), "measurement": 999.0,
+    })
+    result = _facade().query_entities(
+        client=client, **_bound_kwargs(), entity_type="DIMENSION",
+        projection=("handle", "dimension_source"),
+    )
+    observed = result["entities"][0]["dimension_source"]
+    assert observed["text_override_raw"] == "200"
+    assert observed["cached_measurement_raw"] == 220.0
+    assert observed["cached_measurement_status"] == "UNVERIFIED"
+    assert observed["dimtype_base"] == 0
+    assert observed["dimlfac_resolution_status"] == "RESOLVED"
+    assert observed["interpreted_measurement_status"] == "NOT_COMPUTED"
+    assert observed["feature_binding_status"] == "UNRESOLVED"
+    assert "measurement" not in observed
+
+
+@pytest.mark.parametrize("override", [None, "", " ", "<>", "R<> REF", "200"])
+@pytest.mark.parametrize("cached", [None, -5.0, -1.0, 0.0, 220.0])
+def test_dimension_source_preserves_tokens_and_unverified_cache(override, cached) -> None:
+    source = _dimension_source()
+    source.update(text_override_raw=override, cached_measurement_raw=cached)
+    client = _BoundFakeCadClient()
+    client.preload_entity("40", "DIMENSION", "0", {"dimension_source": source})
+    result = _facade().query_entities(
+        client=client, **_bound_kwargs(), projection=("dimension_source",),
+    )
+    observed = result["entities"][0]["dimension_source"]
+    assert observed["text_override_raw"] == override
+    assert observed["cached_measurement_raw"] == cached
+    assert observed["cached_measurement_status"] == (
+        "UNAVAILABLE" if cached is None else "UNVERIFIED"
+    )
+
+
+@pytest.mark.parametrize("entity_type,dimtype", [
+    *[("DIMENSION", kind) for kind in range(2, 9)],
+    ("DIMENSION", 16), ("ARC_DIMENSION", 0),
+])
+def test_dimension_source_does_not_interpret_other_dimension_types(entity_type: str, dimtype: int) -> None:
+    source = _dimension_source()
+    source["dimtype_raw"] = dimtype + 32
+    client = _BoundFakeCadClient()
+    client.preload_entity("40", entity_type, "0", {"dimension_source": source})
+    result = _facade().query_entities(
+        client=client, **_bound_kwargs(), projection=("dimension_source",),
+    )
+    observed = result["entities"][0]["dimension_source"]
+    assert observed["dimtype_base"] == dimtype
+    assert observed["interpreted_measurement_status"] == "UNSUPPORTED_DIM_TYPE"
+
+
+@pytest.mark.parametrize("factor,provenance", [(2.5, "STYLE"), (-2.0, "ENTITY_OVERRIDE"), (None, "UNAVAILABLE")])
+def test_dimension_source_keeps_factor_provenance_and_oblique_points(factor, provenance) -> None:
+    source = _dimension_source()
+    source.update(
+        definition_point_3_wcs=[12.345678901234, 9.876543210987, 3.5],
+        rotation_deg=32.812345678901,
+        cached_measurement_raw=17.125,
+        dimlfac_effective=factor,
+        dimlfac_source=provenance,
+    )
+    client = _BoundFakeCadClient()
+    client.preload_entity("40", "DIMENSION", "0", {"dimension_source": source})
+    result = _facade().query_entities(
+        client=client, **_bound_kwargs(), projection=("dimension_source",),
+    )
+    observed = result["entities"][0]["dimension_source"]
+    assert observed["definition_point_3_wcs"] == source["definition_point_3_wcs"]
+    assert observed["rotation_deg"] == source["rotation_deg"]
+    assert observed["cached_measurement_raw"] == 17.125
+    assert observed["dimlfac_effective"] == factor
+    assert observed["dimlfac_source"] == provenance
+    assert observed["dimlfac_resolution_status"] == ("UNAVAILABLE" if factor is None else "RESOLVED")
+
+
+@pytest.mark.parametrize("field,value", [
+    ("dimtype_raw", True), ("dimtype_raw", -1), ("dimtype_raw", 1.5),
+    ("text_override_raw", 200), ("definition_point_2_wcs", [0, 0]),
+    ("definition_point_3_wcs", [0, float("nan"), 0]),
+    ("cached_measurement_raw", float("inf")), ("cached_measurement_raw", True),
+    ("dimlfac_effective", float("nan")), ("dimlfac_source", "CURRENT_STYLE"),
+    ("extrusion", [0, 0, 0]), ("rotation_deg", float("inf")),
+    ("dimlfac_source", "UNAVAILABLE"), ("dimlfac_effective", None),
+    ("dimlfac_effective", 2.0), ("extrusion", [0, 1, 0]),
+    ("dimension_style_name", 12), ("dimtype_raw", 256),
+    ("extrusion_source", "CURRENT_UCS"),
+])
+def test_dimension_source_rejects_malformed_facts(field: str, value: object) -> None:
+    source = _dimension_source()
+    source[field] = value
+    client = _BoundFakeCadClient()
+    client.preload_entity("40", "DIMENSION", "0", {"dimension_source": source})
+    with pytest.raises(_facade().CadReadFacadeError, match="DIMENSION_SOURCE_INVALID"):
+        _facade().query_entities(
+            client=client, **_bound_kwargs(), projection=("dimension_source",),
+        )
+
+
+def test_dimension_source_rejects_non_dimension_entity() -> None:
+    client = _BoundFakeCadClient()
+    client.preload_entity("40", "LINE", "0", {"dimension_source": _dimension_source()})
+    with pytest.raises(_facade().CadReadFacadeError, match="ENTITY_FIELD_UNAVAILABLE"):
+        _facade().query_entities(
+            client=client, **_bound_kwargs(), projection=("dimension_source",),
+        )
+
+
+@pytest.mark.autocad_mechanical
+@pytest.mark.skipif(
+    os.getenv("CAD_AGENT_FILE_IPC") != "1"
+    or not all(os.getenv(name) for name in (
+        "CAD_AGENT_FILE_IPC_DIR", "CAD_AGENT_AUTOCAD_HWND",
+        "CAD_AGENT_AUTOCAD_LISP_PATH", "CAD_AGENT_DIM_SOURCE_DWG",
+        "CAD_AGENT_DIM_SOURCE_SHA256",
+    )),
+    reason="requires explicit Mechanical FileIPC session and hash-pinned disposable DIM source",
+)
+def test_live_dimension_source_preserves_200_220_conflict() -> None:
+    """Read an explicitly selected active disposable DWG with test-only lineage."""
+    from cad_agent.cli import _live_client
+
+    source = Path(os.environ["CAD_AGENT_DIM_SOURCE_DWG"])
+    expected_hash = os.environ["CAD_AGENT_DIM_SOURCE_SHA256"].lower()
+    original = source.read_bytes()
+    assert sha256(original).hexdigest() == expected_hash
+    client = _live_client(
+        int(os.environ["CAD_AGENT_AUTOCAD_HWND"]),
+        Path(os.environ["CAD_AGENT_AUTOCAD_LISP_PATH"]), 60.0,
+    )
+    bound = _candidate_fixtures(original)
+    bound.pop("candidate")
+    bound["drawing_path"] = str(source)
+    result = _facade().query_entities(
+        client=client, **bound, entity_type="DIMENSION",
+        projection=("handle", "dimension_source"),
+    )
+    assert result["returned_count"] == result["total_count"] == 1
+    assert client.last_exchange_evidence["claim_bound"]
+    assert client.last_exchange_evidence["terminal"]
+    assert client.last_exchange_evidence["ok"]
+    entity = result["entities"][0]
+    facts = entity["dimension_source"]
+    single = client.entity_get(entity["handle"])["dimension_source"]
+    assert all(facts[key] == value for key, value in single.items())
+    assert facts["text_override_raw"] == "200"
+    assert facts["cached_measurement_raw"] == 220.0
+    assert facts["cached_measurement_status"] == "UNVERIFIED"
+    assert facts["dimlfac_effective"] == 1.0
+    assert math.dist(facts["definition_point_2_wcs"], facts["definition_point_3_wcs"]) == 220.0
+    assert facts["interpreted_measurement_status"] == "NOT_COMPUTED"
+    assert facts["feature_binding_status"] == "UNRESOLVED"
+    assert source.read_bytes() == original
 
 
 def test_observe_drawing_returns_exact_bound_identity_and_deterministic_summary() -> None:

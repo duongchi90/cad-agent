@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 import json
+import math
 import ntpath
 from typing import Protocol
 
@@ -33,6 +34,7 @@ _GEOMETRY_FIELDS = frozenset(
         "height",
         "rotation_deg",
         "attributes",
+        "dimension_source",
     }
 )
 _ALLOWED_PROJECTION_FIELDS = _BASE_FIELDS | _GEOMETRY_FIELDS
@@ -335,6 +337,70 @@ def _read_entity_index(
     return entities
 
 
+def _normalize_dimension_source(value: object, entity_type: str) -> dict[str, object]:
+    """Keep DIM source facts separate from computed measurements.
+
+    Definition points are WCS coordinates. ``rotation_deg`` is the group-50
+    dimension-line angle in OCS, whose normal is ``extrusion``. The text token
+    is group 1, not resolved display text. Group 42 remains unverified even
+    when it agrees with geometry, and includes native sentinel values such
+    as -1. Neither the cache nor the point separation binds a measured feature.
+    """
+    fields = {
+        "dimtype_raw", "text_override_raw", "dimension_style_name",
+        "definition_point_2_wcs", "definition_point_3_wcs", "rotation_deg",
+        "extrusion", "extrusion_source", "cached_measurement_raw",
+        "dimlfac_effective", "dimlfac_source",
+    }
+    if not isinstance(value, Mapping) or set(value) != fields:
+        _fail("DIMENSION_SOURCE_INVALID")
+
+    def finite(number: object) -> bool:
+        if type(number) not in (int, float):
+            return False
+        try:
+            return math.isfinite(number)
+        except OverflowError:
+            return False
+
+    raw_type = value["dimtype_raw"]
+    if type(raw_type) is not int or not 0 <= raw_type <= 255:
+        _fail("DIMENSION_SOURCE_INVALID")
+    for field in ("text_override_raw", "dimension_style_name"):
+        if value[field] is not None and type(value[field]) is not str:
+            _fail("DIMENSION_SOURCE_INVALID")
+    for field in ("definition_point_2_wcs", "definition_point_3_wcs", "extrusion"):
+        point = value[field]
+        if point is None and field != "extrusion":
+            continue
+        if not isinstance(point, list) or len(point) != 3 or not all(map(finite, point)):
+            _fail("DIMENSION_SOURCE_INVALID")
+    if not any(value["extrusion"]) or value["extrusion_source"] not in ("ENTITY", "DXF_DEFAULT"):
+        _fail("DIMENSION_SOURCE_INVALID")
+    if value["extrusion_source"] == "DXF_DEFAULT" and value["extrusion"] != [0, 0, 1]:
+        _fail("DIMENSION_SOURCE_INVALID")
+    for field in ("cached_measurement_raw", "rotation_deg", "dimlfac_effective"):
+        if value[field] is not None and not finite(value[field]):
+            _fail("DIMENSION_SOURCE_INVALID")
+    factor_source = value["dimlfac_source"]
+    if factor_source not in ("ENTITY_OVERRIDE", "STYLE", "DXF_DEFAULT", "UNAVAILABLE"):
+        _fail("DIMENSION_SOURCE_INVALID")
+    if (factor_source == "UNAVAILABLE") != (value["dimlfac_effective"] is None):
+        _fail("DIMENSION_SOURCE_INVALID")
+    if factor_source == "DXF_DEFAULT" and value["dimlfac_effective"] != 1:
+        _fail("DIMENSION_SOURCE_INVALID")
+    base = raw_type & 31
+    ordinary_linear = entity_type == "DIMENSION" and base in (0, 1)
+    return {
+        **deepcopy(dict(value)),
+        "dimtype_base": base,
+        "cached_measurement_status": "UNAVAILABLE" if value["cached_measurement_raw"] is None else "UNVERIFIED",
+        "dimlfac_resolution_status": "UNAVAILABLE" if factor_source == "UNAVAILABLE" else "RESOLVED",
+        "interpreted_measurement_status": "NOT_COMPUTED" if ordinary_linear else "UNSUPPORTED_DIM_TYPE",
+        "feature_binding_status": "UNRESOLVED",
+    }
+
+
 def _project_entity_record(
     index: Mapping[str, str],
     projection: Sequence[str],
@@ -353,6 +419,11 @@ def _project_entity_record(
     for field in projection:
         if field not in raw:
             _fail("ENTITY_FIELD_UNAVAILABLE")
+        if field == "dimension_source":
+            if index["type"] not in ("DIMENSION", "ARC_DIMENSION"):
+                _fail("ENTITY_FIELD_UNAVAILABLE")
+            result[field] = _normalize_dimension_source(raw[field], index["type"])
+            continue
         result[field] = deepcopy(
             index["handle"] if detailed is not None and field == "handle" else raw[field]
         )

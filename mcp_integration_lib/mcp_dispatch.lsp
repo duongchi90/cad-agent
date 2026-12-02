@@ -1009,6 +1009,57 @@
   )
 )
 
+(defun mcp-dim-factor (ename data / tags seen active pending factor malformed tag style)
+  (setq tags (cdr (cadr (assoc -3 (entget ename '("ACAD"))))))
+  (while tags
+    (setq tag (car tags) tags (cdr tags))
+    (cond
+      ((equal tag '(1000 . "DSTYLE"))
+        (if (and (not seen) (equal (car tags) '(1002 . "{")))
+          (setq seen T active T tags (cdr tags))
+          (setq malformed T)))
+      ((and active (equal tag '(1002 . "}"))) (setq active nil))
+      ((and active (= (car tag) 1070))
+        (setq pending (car tags) tags (cdr tags))
+        (cond
+          ((or (null pending) (= (car pending) 1002)) (setq malformed T))
+          ((= (cdr tag) 144)
+           (if (and (= (car pending) 1040) (numberp (cdr pending)) (null factor))
+            (setq factor (cdr pending))
+            (setq malformed T)))))
+      (active (setq malformed T))
+    )
+  )
+  (cond
+    ((or malformed active) (list nil "UNAVAILABLE"))
+    ((numberp factor) (list factor "ENTITY_OVERRIDE"))
+    ((and (assoc 3 data) (setq style (tblobjname "DIMSTYLE" (cdr (assoc 3 data)))))
+      (setq factor (assoc 144 (entget style)))
+      (cond
+        ((not factor) (list 1.0 "DXF_DEFAULT"))
+        ((numberp (cdr factor)) (list (cdr factor) "STYLE"))
+        (T (list nil "UNAVAILABLE"))))
+    (T (list nil "UNAVAILABLE"))
+  )
+)
+
+(defun mcp-dim-source (ename data / factor normal)
+  (setq factor (mcp-dim-factor ename data) normal (assoc 210 data))
+  (mcp-object (list
+    (cons "dimtype_raw" (cdr (assoc 70 data)))
+    (cons "text_override_raw" (cdr (assoc 1 data)))
+    (cons "dimension_style_name" (cdr (assoc 3 data)))
+    (cons "definition_point_2_wcs" (if (assoc 13 data) (mcp-array (cdr (assoc 13 data)))))
+    (cons "definition_point_3_wcs" (if (assoc 14 data) (mcp-array (cdr (assoc 14 data)))))
+    (cons "rotation_deg" (if (assoc 50 data) (mcp-angle-degrees (cdr (assoc 50 data)))))
+    (cons "extrusion" (mcp-array (if normal (cdr normal) '(0.0 0.0 1.0))))
+    (cons "extrusion_source" (if normal "ENTITY" "DXF_DEFAULT"))
+    (cons "cached_measurement_raw" (cdr (assoc 42 data)))
+    (cons "dimlfac_effective" (car factor))
+    (cons "dimlfac_source" (cadr factor))
+  ))
+)
+
 (defun mcp-op-entity-get (params / ename data entity-type pairs)
   (setq ename (mcp-entity-from-handle (mcp-param params "entity_id")))
   (if (not ename)
@@ -1062,11 +1113,15 @@
             (append pairs
               (list
                 (cons "dimtype" (cdr (assoc 70 data)))
+                (cons "dimension_source" (mcp-dim-source ename data))
                 (cons "defpoint2" (mcp-array (cdr (assoc 13 data))))
                 (cons "defpoint3" (mcp-array (cdr (assoc 14 data))))
               )
             )
           )
+        )
+        ((= entity-type "ARC_DIMENSION")
+          (setq pairs (cons (cons "dimension_source" (mcp-dim-source ename data)) pairs))
         )
         ((member entity-type '("TEXT" "MTEXT"))
           (setq pairs
