@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from hashlib import sha256
+import math
+import os
 import importlib.util
 from importlib import import_module
 from pathlib import Path
@@ -135,6 +138,65 @@ def _bound_kwargs() -> dict[str, object]:
     fixtures.pop("candidate")
     fixtures["drawing_path"] = _DRAWING_PATH
     return fixtures
+
+
+@pytest.mark.autocad_mechanical
+@pytest.mark.skipif(
+    os.getenv("CAD_AGENT_FILE_IPC") != "1"
+    or not all(os.getenv(name) for name in (
+        "CAD_AGENT_FILE_IPC_DIR", "CAD_AGENT_AUTOCAD_HWND",
+        "CAD_AGENT_AUTOCAD_LISP_PATH", "CAD_AGENT_DIM_SOURCE_DWG",
+        "CAD_AGENT_DIM_SOURCE_SHA256",
+    )),
+    reason="requires explicit Mechanical FileIPC session and hash-pinned disposable DIM source",
+)
+def test_live_dimension_source_preserves_200_220_conflict() -> None:
+    """Read an explicitly selected active disposable DWG through the live-only FileIPC client."""
+    from cad_agent.cli import _live_client
+
+    source = Path(os.environ["CAD_AGENT_DIM_SOURCE_DWG"])
+    expected_hash = os.environ["CAD_AGENT_DIM_SOURCE_SHA256"].lower()
+    original = source.read_bytes()
+    assert sha256(original).hexdigest() == expected_hash
+    client = _live_client(
+        int(os.environ["CAD_AGENT_AUTOCAD_HWND"]),
+        Path(os.environ["CAD_AGENT_AUTOCAD_LISP_PATH"]), 60.0,
+    )
+    def assert_active_fixture() -> None:
+        state = client.drawing_get_variables(["DWGPREFIX", "DWGNAME"])
+        assert (Path(state["DWGPREFIX"]) / state["DWGNAME"]).samefile(source)
+
+    assert_active_fixture()
+    dims = [row for row in client.entity_list() if row["type"] == "DIMENSION"]
+    assert len(dims) == 1
+    handle = dims[0]["handle"]
+    single = client.entity_get(handle)["dimension_source"]
+    assert client.last_exchange_evidence["claim_bound"]
+    assert client.last_exchange_evidence["terminal"] and client.last_exchange_evidence["ok"]
+    batch = client.entity_get_many([handle])
+    assert client.last_exchange_evidence["claim_bound"]
+    assert client.last_exchange_evidence["terminal"] and client.last_exchange_evidence["ok"]
+    assert len(batch) == 1 and batch[0]["handle"] == handle
+    facts = batch[0]["dimension_source"]
+    assert facts == single
+    assert facts["text_override_raw"] == "200"
+    assert facts["cached_measurement_raw"] == 220.0
+    assert facts["dimlfac_effective"] == 1.0
+    assert math.dist(facts["definition_point_2_wcs"], facts["definition_point_3_wcs"]) == 220.0
+    assert_active_fixture()
+    assert source.read_bytes() == original
+
+
+def test_bound_query_refuses_live_dim_source_before_contacting_cad() -> None:
+    class NoCadAccess:
+        def drawing_get_variables(self, names):
+            pytest.fail("unbound DIM projection contacted live CAD")
+
+    with pytest.raises(_facade().CadReadFacadeError, match="^PROJECTION_UNSUPPORTED$"):
+        _facade().query_entities(
+            client=NoCadAccess(), **_bound_kwargs(),
+            entity_type="DIMENSION", projection=("handle", "dimension_source"),
+        )
 
 
 def test_observe_drawing_returns_exact_bound_identity_and_deterministic_summary() -> None:
