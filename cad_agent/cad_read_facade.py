@@ -160,6 +160,10 @@ def _fail(code: str) -> None:
     raise CadReadFacadeError(code)
 
 
+def _is_unsupported_batch_command(error: Exception) -> bool:
+    return str(error) == "IPC_COMMAND_UNSUPPORTED"
+
+
 def _string(value: object, code: str) -> str:
     if type(value) is not str or not value:
         _fail(code)
@@ -313,6 +317,7 @@ def _read_entity_index(
     if not isinstance(raw_entities, list):
         _fail("ENTITY_LIST_INVALID")
     entities: list[dict[str, str]] = []
+    seen_handles: set[str] = set()
     for raw in raw_entities:
         if not isinstance(raw, Mapping):
             _fail("ENTITY_LIST_INVALID")
@@ -321,6 +326,10 @@ def _read_entity_index(
             "type": _string(raw.get("type"), "ENTITY_LIST_INVALID"),
             "layer": _string(raw.get("layer"), "ENTITY_LIST_INVALID"),
         }
+        key = item["handle"].casefold()
+        if key in seen_handles:
+            _fail("ENTITY_LIST_INVALID")
+        seen_handles.add(key)
         entities.append(item)
     entities.sort(key=lambda item: (item["handle"].casefold(), item["handle"]))
     return entities
@@ -387,6 +396,8 @@ def _project_entity_batch(
     try:
         raw_entities = batch_reader([item["handle"] for item in selected])
     except Exception as error:
+        if _is_unsupported_batch_command(error):
+            return None
         raise CadReadFacadeError("ENTITY_GET_FAILED") from error
     _validate_client_drawing(client, expected_path)
     if not isinstance(raw_entities, list):
