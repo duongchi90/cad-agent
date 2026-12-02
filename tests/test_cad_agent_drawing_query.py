@@ -100,6 +100,17 @@ class _RecordingClient:
         return dict(self.entities[entity_id])
 
 
+class _UnsupportedBatchClient(_RecordingClient):
+    def __init__(self, drawing_path: str = _DRAWING_PATH) -> None:
+        super().__init__(drawing_path)
+        self.entity_get_many_calls = 0
+
+    def entity_get_many(self, entity_ids: list[str]) -> list[dict[str, object]]:
+        self.entity_get_many_calls += 1
+        del entity_ids
+        raise RuntimeError("IPC_COMMAND_UNSUPPORTED")
+
+
 def _live_query(**overrides: object) -> dict[str, object]:
     query: dict[str, object] = {
         "schema_version": "entity-query-1.0",
@@ -128,6 +139,29 @@ def test_public_surface_and_offline_observation_are_bounded() -> None:
     )
     assert observation["structural_summary"]["candidate_binding_count"] == 1
     assert len(observation["observation_sha256"]) == 64
+
+
+def test_query_falls_back_when_dispatcher_lacks_batch_command() -> None:
+    client = _UnsupportedBatchClient()
+
+    result = _module().query_entities(
+        client,
+        expected_active_document_path=_DRAWING_PATH,
+        query=_live_query(),
+        **_bound(),
+    )
+
+    assert result["entities"] == [
+        {
+            "handle": "10",
+            "type": "LINE",
+            "layer": "SHAFT",
+            "start": (0.0, 0.0),
+            "end": (100.0, 0.0),
+        }
+    ]
+    assert client.entity_get_many_calls == 1
+    assert client.entity_get_calls == ["10"]
 
 
 def test_observation_is_deterministic_and_validated() -> None:
@@ -166,6 +200,79 @@ def test_exact_handle_query_uses_only_bounded_entity_get_calls() -> None:
     assert result["entities"][0]["start"] == (0.0, 0.0)
     assert len(result["result_sha256"]) == 64
     assert module.validate_entity_query_result(result) == result
+
+
+def test_query_uses_optional_batch_read_and_restores_canonical_handle_order() -> None:
+    module = _module()
+
+    class _BatchRecordingClient(_RecordingClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entity_get_many_calls: list[list[str]] = []
+            for index in range(1, 65):
+                handle = f"{index:X}"
+                self.entities[handle] = {
+                    "handle": handle,
+                    "type": "LINE",
+                    "layer": "LONGITUDINAL",
+                    "start": (float(index), 0.0),
+                    "end": (float(index) + 1.0, 1.0),
+                }
+
+        def entity_get_many(self, entity_ids: list[str]) -> list[dict[str, object]]:
+            self.entity_get_many_calls.append(list(entity_ids))
+            return [dict(self.entities[handle]) for handle in reversed(entity_ids)]
+
+    client = _BatchRecordingClient()
+    requested = [f"{index:X}" for index in range(1, 65)]
+    result = module.query_entities(
+        client=client,
+        **_bound(),
+        expected_active_document_path=_DRAWING_PATH,
+        query=_live_query(handles=requested),
+    )
+
+    canonical = sorted(requested, key=lambda item: (item.casefold(), item))
+    assert client.entity_get_many_calls == [canonical]
+    assert client.entity_get_calls == []
+    assert [item["handle"] for item in result["entities"]] == canonical
+    assert module.validate_entity_query_result(result) == result
+
+
+def test_batch_read_keeps_registry_bound_missing_entities_fail_closed() -> None:
+    module = _module()
+    bound = _bound()
+    component_id = bound["registry"]["components"][0]["component_id"]
+
+    class _MissingBatchClient(_RecordingClient):
+        def entity_get_many(self, entity_ids: list[str]) -> list[dict[str, object]]:
+            del entity_ids
+            return []
+
+    with pytest.raises(module.DrawingQueryError, match="REGISTRY_ENTITY_BINDING_NOT_OBSERVED"):
+        module.query_entities(
+            client=_MissingBatchClient(),
+            **bound,
+            expected_active_document_path=_DRAWING_PATH,
+            query=_live_query(handles=[], component_ids=[component_id]),
+        )
+
+
+def test_batch_read_rejects_an_entity_identity_outside_the_selector() -> None:
+    module = _module()
+
+    class _WrongIdentityBatchClient(_RecordingClient):
+        def entity_get_many(self, entity_ids: list[str]) -> list[dict[str, object]]:
+            del entity_ids
+            return [{"handle": "FFFF", "type": "LINE", "layer": "SHAFT"}]
+
+    with pytest.raises(module.DrawingQueryError, match="ENTITY_IDENTITY_MISMATCH"):
+        module.query_entities(
+            client=_WrongIdentityBatchClient(),
+            **_bound(),
+            expected_active_document_path=_DRAWING_PATH,
+            query=_live_query(handles=["10"]),
+        )
 
 
 def test_component_selector_resolves_only_registry_bound_handle() -> None:
