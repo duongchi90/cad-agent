@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "gate_receipts_v3.schema.json",
+  "title": "Marine CAD V3 Gate Receipts (G00A, G00B, G14, G15)",
+  "type": "object",
+  "$defs": {
+    "G00A_INTAKE_AND_SOURCE_HASH": {
+      "type": "object",
+      "required": ["run_id", "vessel_id", "execution_mode", "files", "missing_files"],
+      "properties": {
+        "run_id": { "type": "string", "minLength": 1 },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "path", "bytes", "sha256", "protection_status"]
+          }
+        }
+      }
+    },
+    "G00B_DESIGN_INVENTORY_COVERAGE": {
+      "type": "object",
+      "required": [
+        "gate",
+        "run_id",
+        "status",
+        "station_count",
+        "PRESENT_IN_DESIGN_AND_IN_SPEC",
+        "PRESENT_IN_DESIGN_MISSING_FROM_SPEC",
+        "PRESENT_IN_SPEC_NOT_FOUND_IN_DESIGN",
+        "AMBIGUOUS_SOURCE",
+        "VALUE_MISMATCHES",
+        "MISSING_REQUIRED_STATIONS"
+      ],
+      "properties": {
+        "status": { "enum": ["PASS", "FAIL"] }
+      }
+    },
+    "G14_CROSS_ZONE_3D_CONSISTENCY": {
+      "type": "object",
+      "required": ["gate", "run_id", "status", "checks_performed", "mismatch_count", "mismatches"],
+      "properties": {
+        "gate": { "const": "G14_CROSS_ZONE_3D_CONSISTENCY" },
+        "status": { "enum": ["PASS", "FAIL"] },
+        "mismatch_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "G15_ARTIFACT_SET_COHERENCE": {
+      "type": "object",
+      "required": ["gate", "run_id", "status", "coherence_verdict", "checked_artifacts", "artifact_sha256_map", "checked_nested_files_count", "stale_count", "stale_items"],
+      "properties": {
+        "gate": { "const": "G15_ARTIFACT_SET_COHERENCE" },
+        "status": { "enum": ["PASS", "FAIL"] },
+        "coherence_verdict": { "enum": ["COHERENT", "STALE_ARTIFACT_SET"] },
+        "artifact_sha256_map": { "type": "object" },
+        "checked_nested_files_count": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

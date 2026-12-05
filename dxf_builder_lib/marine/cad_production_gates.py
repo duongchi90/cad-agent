@@ -23,7 +23,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import ezdxf
 from ezdxf.math import bulge_to_arc
@@ -413,6 +413,58 @@ def extract_dstyle_overrides(dim_ent: Any) -> dict[int, Any]:
     return out
 
 
+def assert_no_source_path_alias(
+    source_files: Sequence[Path],
+    write_targets: Sequence[Path | None] = (),
+    write_dirs: Sequence[Path | None] = (),
+) -> None:
+    """Reject resolved/samefile aliasing between immutable sources and writable outputs/scratch dirs."""
+    src_resolved: list[tuple[Path, str, Path]] = []
+    for sf in source_files:
+        p = Path(sf)
+        rp = p.resolve()
+        src_resolved.append((p, os.path.normcase(str(rp)), rp))
+    if not src_resolved:
+        return
+
+    for wt in write_targets:
+        if wt is None:
+            continue
+        wp = Path(wt)
+        wrp = wp.resolve()
+        w_norm = os.path.normcase(str(wrp))
+        for orig_s, s_norm, _ in src_resolved:
+            if w_norm == s_norm:
+                raise ValueError(f"SOURCE_PATH_ALIAS_FORBIDDEN: write target {wp} aliases immutable source {orig_s}")
+            if wp.exists() and orig_s.exists():
+                try:
+                    if os.path.samefile(wp, orig_s):
+                        raise ValueError(f"SOURCE_PATH_ALIAS_FORBIDDEN: samefile alias {wp} == {orig_s}")
+                except OSError:
+                    pass
+
+    for wd in write_dirs:
+        if wd is None:
+            continue
+        wdr = Path(wd).resolve()
+        wd_norm = os.path.normcase(str(wdr))
+        for orig_s, _, s_rp in src_resolved:
+            parent_norm = os.path.normcase(str(s_rp.parent))
+            if wd_norm == os.path.normcase(str(s_rp)) or wdr in s_rp.parents:
+                if wd_norm == parent_norm or wdr == s_rp.parent or wdr == s_rp:
+                    raise ValueError(
+                        f"SOURCE_PATH_ALIAS_FORBIDDEN: writable directory {wd} overlaps immutable source {orig_s}"
+                    )
+
+
+def _receipt_native_execution_ok(receipt: dict[str, Any] | None) -> bool:
+    """Return True only when native receipt proves immutability, exit_code==0, and output_sha256."""
+    if not _receipt_input_immutable(receipt):
+        return False
+    assert receipt is not None
+    return receipt.get("exit_code") == 0 and bool(receipt.get("output_sha256"))
+
+
 def save_and_audit_dwg_autocad(
     dxf_path: Path,
     dwg_candidates: list[Path],
@@ -420,10 +472,17 @@ def save_and_audit_dwg_autocad(
     active_layer: str = "Dim",
     accore_exe: Path = ACCORE_DEFAULT,
     scratch_dir: Path | None = None,
+    protected_sources: Sequence[Path] = (),
 ) -> dict[str, Any]:
     """Restore & apply dimstyle across all DIMENSIONs, run AUDIT 0/0, and save DWG with lock fallback."""
+    guard_sources = [dxf_path] + list(protected_sources)
+    assert_no_source_path_alias(
+        guard_sources,
+        write_targets=list(dwg_candidates) + ([scratch_dir / "audit_apply_save.scr"] if scratch_dir else []),
+        write_dirs=[scratch_dir] if scratch_dir is not None else (),
+    )
     if not accore_exe.exists():
-        return {"audit_status": "ACCORE_NOT_FOUND", "dwg_path": None, "dwg_lock_fallback": False, "dwg_sha256": None}
+        return {"audit_status": "ACCORE_NOT_FOUND", "dwg_path": None, "dwg_lock_fallback": False, "dwg_sha256": None, "exit_code": None}
     dwg_target: Path | None = None
     for cand in dwg_candidates:
         try:
@@ -460,7 +519,7 @@ def save_and_audit_dwg_autocad(
                 "2018",
                 f'"{dwg_target}"',
                 "_.QUIT",
-                "_No",
+                "_Yes",
                 "",
             ]),
             encoding="utf-8",
@@ -470,9 +529,10 @@ def save_and_audit_dwg_autocad(
             capture_output=True, text=True, timeout=180,
         )
         out_clean = ((proc.stdout or "") + "\n" + (proc.stderr or "")).replace("\x00", "")
-        ok = ("Total errors found 0 fixed 0" in out_clean) and dwg_target.exists()
+        ok = (proc.returncode == 0) and ("Total errors found 0 fixed 0" in out_clean) and dwg_target.exists()
         return {
             "audit_status": "PASS_0_0" if ok else f"FAIL_RC_{proc.returncode}",
+            "exit_code": proc.returncode,
             "dwg_path": str(dwg_target) if dwg_target.exists() else None,
             "dwg_lock_fallback": bool(dwg_candidates and dwg_target != dwg_candidates[0]),
             "dwg_sha256": sha256_file(dwg_target) if dwg_target.exists() else None,
@@ -577,6 +637,75 @@ def _classify_lwpolyline_role(layer: str, prof: dict[str, Any]) -> str:
     return "UNCLASSIFIED"
 
 
+def _run_accore_immutable_dwg(
+    accore_exe: Path,
+    source_dwg: Path,
+    disposable_dwg: Path,
+    script_path: Path,
+    script_lines: Sequence[str],
+    output_dxf: Path,
+    ac_bin: str,
+    ac_env: dict[str, str],
+) -> tuple[subprocess.CompletedProcess[str], dict[str, Any], str]:
+    """Run accoreconsole on a writable disposable DWG copy with _.QUIT _Yes and verify full immutability."""
+    assert_no_source_path_alias([source_dwg], write_targets=[disposable_dwg, script_path, output_dxf])
+    if output_dxf.exists():
+        output_dxf.unlink()
+    shutil.copy2(source_dwg, disposable_dwg)
+    primary_before = sha256_file(source_dwg)
+    copy_before = sha256_file(disposable_dwg)
+    script_text = "\n".join(script_lines) + "\n"
+    script_path.write_text(script_text, encoding="utf-8")
+    proc = subprocess.run(
+        [str(accore_exe), "/i", str(disposable_dwg), "/s", str(script_path), "/l", "en-US"],
+        capture_output=True, text=True, timeout=180, cwd=ac_bin, env=ac_env,
+    )
+    copy_after = sha256_file(disposable_dwg) if disposable_dwg.exists() else None
+    primary_after = sha256_file(source_dwg) if source_dwg.exists() else None
+    input_immutable = bool(
+        copy_before
+        and copy_after == copy_before
+        and primary_after == primary_before == copy_before
+    )
+    out_txt = ((proc.stdout or "") + "\n" + (proc.stderr or "")).replace("\x00", "")
+    receipt: dict[str, Any] = {
+        "accore_exe": str(accore_exe),
+        "autocad_version": accore_exe.parent.name,
+        "disposable_input_dwg": str(disposable_dwg),
+        "primary_dwg_sha256_before": primary_before,
+        "primary_dwg_sha256_after": primary_after,
+        "input_sha256": copy_before,
+        "input_sha256_after": copy_after,
+        "read_only_mask_used": False,
+        "input_immutable": input_immutable,
+        "input_mutation_status": "INPUT_IMMUTABLE_VERIFIED" if input_immutable else "INPUT_MUTATED",
+        "command_script": list(script_lines),
+        "output_dxf": str(output_dxf),
+        "output_sha256": sha256_file(output_dxf) if output_dxf.exists() else None,
+        "exit_code": proc.returncode,
+    }
+    return proc, receipt, out_txt
+
+
+def _receipt_input_immutable(receipt: dict[str, Any] | None) -> bool:
+    """Return True only when native receipt proves both primary and disposable DWG remained immutable."""
+    if not isinstance(receipt, dict):
+        return False
+    if receipt.get("read_only_mask_used", False) is not False:
+        return False
+    if receipt.get("input_mutation_status") != "INPUT_IMMUTABLE_VERIFIED":
+        return False
+    pb = receipt.get("primary_dwg_sha256_before")
+    pa = receipt.get("primary_dwg_sha256_after")
+    b = receipt.get("input_sha256")
+    a = receipt.get("input_sha256_after")
+    return bool(
+        receipt.get("input_immutable") is True
+        and pb and pa and b and a
+        and pb == pa == b == a
+    )
+
+
 def run_universal_cad_gates(
     dxf_path: Path,
     dwg_path: Path | None = None,
@@ -641,6 +770,8 @@ def run_universal_cad_gates(
     audit_rt_status = "NOT RUN"
     rt_receipt: dict[str, Any] | None = None
     live_receipt: dict[str, Any] | None = None
+    p1: subprocess.CompletedProcess[str] | None = None
+    p2: subprocess.CompletedProcess[str] | None = None
 
     if dwg_path is not None and not skip_autocad:
         if not accore_exe.exists():
@@ -649,36 +780,35 @@ def run_universal_cad_gates(
             dwg_in_sha = sha256_file(dwg_path) if dwg_path.exists() else None
             with tempfile.TemporaryDirectory() as td_fallback:
                 work_dir = scratch_dir if scratch_dir is not None else Path(td_fallback)
-                work_dir.mkdir(parents=True, exist_ok=True)
                 copy_dwg = work_dir / f"ro_{dwg_path.name}"
-                shutil.copy2(dwg_path, copy_dwg)
                 rt_dxf = work_dir / f"{dwg_path.stem}_GATE_RT.dxf"
-                if rt_dxf.exists():
-                    rt_dxf.unlink()
                 scr1 = work_dir / "gate_dxfout.scr"
-                scr1_txt = f"_.AUDIT\n_No\n_DXFOUT\n{rt_dxf}\n16\n_.QUIT\n_No\n"
-                scr1.write_text(scr1_txt, encoding="utf-8")
+                live_dwg = work_dir / f"live_{dwg_path.name}"
+                live_dxf = work_dir / f"{dwg_path.stem}_LIVE_DIM_RT.dxf"
+                scr2 = work_dir / "gate_live_dim.scr"
+                guard_sources = list(source_files or []) + [dxf_path, dwg_path]
+                assert_no_source_path_alias(
+                    guard_sources,
+                    write_targets=[copy_dwg, rt_dxf, scr1, live_dwg, live_dxf, scr2, work_dir / "console_g04.txt", work_dir / "console_g05.txt", work_dir / "receipt.json"],
+                    write_dirs=[work_dir] if scratch_dir is not None else (),
+                )
+                work_dir.mkdir(parents=True, exist_ok=True)
                 ac_env = os.environ.copy()
                 ac_bin = str(accore_exe.parent)
                 ac_env["PATH"] = ac_bin + os.pathsep + ac_env.get("PATH", "")
-                p1 = subprocess.run(
-                    [str(accore_exe), "/i", str(copy_dwg), "/s", str(scr1), "/l", "en-US"],
-                    capture_output=True, text=True, timeout=180, cwd=ac_bin, env=ac_env,
+
+                scr1_cmds = ["_.AUDIT", "_No", "_DXFOUT", str(rt_dxf), "16", "_.QUIT", "_Yes"]
+                p1, rt_receipt, out1 = _run_accore_immutable_dwg(
+                    accore_exe, dwg_path, copy_dwg, scr1, scr1_cmds, rt_dxf, ac_bin, ac_env
                 )
-                out1 = ((p1.stdout or "") + "\n" + (p1.stderr or "")).replace("\x00", "")
-                audit_ok = ("Total errors found 0 fixed 0" in out1) and rt_dxf.exists()
-                audit_rt_status = "PASS_0_0" if audit_ok else f"FAIL_RC_{p1.returncode}"
-                rt_receipt = {
-                    "accore_exe": str(accore_exe),
-                    "autocad_version": accore_exe.parent.name,
-                    "disposable_input_dwg": str(copy_dwg),
-                    "input_sha256": dwg_in_sha,
-                    "command_script": scr1_txt.strip().splitlines(),
-                    "output_dxf": str(rt_dxf),
-                    "output_sha256": sha256_file(rt_dxf) if rt_dxf.exists() else None,
-                    "exit_code": p1.returncode,
-                    "cleanup_status": "TEMP_AUTO" if scratch_dir is None else "SCRATCH_RETAINED",
-                }
+                rt_receipt["cleanup_status"] = "TEMP_AUTO" if scratch_dir is None else "SCRATCH_RETAINED"
+                if not _receipt_input_immutable(rt_receipt):
+                    audit_rt_status = "FAIL_INPUT_MUTATED"
+                elif p1.returncode != 0:
+                    audit_rt_status = f"FAIL_RC_{p1.returncode}"
+                else:
+                    audit_ok = ("Total errors found 0 fixed 0" in out1) and rt_dxf.exists() and bool(rt_receipt.get("output_sha256"))
+                    audit_rt_status = "PASS_0_0" if audit_ok else f"FAIL_AUDIT_RC_{p1.returncode}"
                 if scratch_dir is not None:
                     log1 = work_dir / "console_g05.txt"
                     log1.write_text(out1, encoding="utf-8")
@@ -686,30 +816,11 @@ def run_universal_cad_gates(
                 if rt_dxf.exists():
                     rt_doc = ezdxf.readfile(rt_dxf)
 
-                live_dwg = work_dir / f"live_{dwg_path.name}"
-                shutil.copy2(dwg_path, live_dwg)
-                live_dxf = work_dir / f"{dwg_path.stem}_LIVE_DIM_RT.dxf"
-                if live_dxf.exists():
-                    live_dxf.unlink()
-                scr2 = work_dir / "gate_live_dim.scr"
-                scr2_cmds = ["_.DIMLINEAR", "0,-45000", "1000,-45000", "500,-44600", "_DXFOUT", str(live_dxf), "16", "_.QUIT", "_No"]
-                scr2.write_text("\n".join(scr2_cmds) + "\n", encoding="utf-8")
-                p2 = subprocess.run(
-                    [str(accore_exe), "/i", str(live_dwg), "/s", str(scr2), "/l", "en-US"],
-                    capture_output=True, text=True, timeout=180, cwd=ac_bin, env=ac_env,
+                scr2_cmds = ["_.DIMLINEAR", "0,-45000", "1000,-45000", "500,-44600", "_DXFOUT", str(live_dxf), "16", "_.QUIT", "_Yes"]
+                p2, live_receipt, out2 = _run_accore_immutable_dwg(
+                    accore_exe, dwg_path, live_dwg, scr2, scr2_cmds, live_dxf, ac_bin, ac_env
                 )
-                out2 = ((p2.stdout or "") + "\n" + (p2.stderr or "")).replace("\x00", "")
-                live_receipt = {
-                    "accore_exe": str(accore_exe),
-                    "autocad_version": accore_exe.parent.name,
-                    "disposable_input_dwg": str(live_dwg),
-                    "input_sha256": dwg_in_sha,
-                    "command_script": scr2_cmds,
-                    "output_dxf": str(live_dxf),
-                    "output_sha256": sha256_file(live_dxf) if live_dxf.exists() else None,
-                    "exit_code": p2.returncode,
-                    "cleanup_status": "TEMP_AUTO" if scratch_dir is None else "SCRATCH_RETAINED",
-                }
+                live_receipt["cleanup_status"] = "TEMP_AUTO" if scratch_dir is None else "SCRATCH_RETAINED"
                 if scratch_dir is not None:
                     log2 = work_dir / "console_g04.txt"
                     log2.write_text(out2, encoding="utf-8")
@@ -892,7 +1003,7 @@ def run_universal_cad_gates(
                         and live_info["solid_arrow_count"] >= 2
                         and live_info["solid_arrow_colors"] == [int(live_exp["arrow_color"])]
                     )
-                g04_ok = base_live_ok
+                g04_ok = base_live_ok and _receipt_native_execution_ok(live_receipt) and (p2 is not None and p2.returncode == 0)
         g04 = {"status": "PASS" if g04_ok else "FAIL", **live_info, "native_receipt": live_receipt}
 
     # G05: UTF-8 Preservation & Native AutoCAD AUDIT (explicitly separates DXF UTF-8 from native AUDIT)
@@ -918,7 +1029,14 @@ def run_universal_cad_gates(
                     s = e.dxf.text if e.dxftype() == "TEXT" else (e.plain_text() if hasattr(e, "plain_text") else "")
                     if "?" in s:
                         q_hits_rt.append(s)
-        g05_ok = (audit_rt_status == "PASS_0_0") and (rt_doc is not None) and len(q_hits_local) == 0 and len(q_hits_rt) == 0
+        g05_ok = (
+            (audit_rt_status == "PASS_0_0")
+            and _receipt_native_execution_ok(rt_receipt)
+            and (p1 is not None and p1.returncode == 0)
+            and (rt_doc is not None)
+            and len(q_hits_local) == 0
+            and len(q_hits_rt) == 0
+        )
         g05 = {
             "status": "PASS" if g05_ok else "FAIL",
             "dxf_utf8_status": "PASS" if len(q_hits_local) == 0 else "FAIL",

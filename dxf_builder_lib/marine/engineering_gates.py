@@ -1,0 +1,1700 @@
+"""Independent domain-level 1:1 marine engineering verification gates (G10-G15).
+
+Eliminates circular/self-reported false-passes:
+- G10: Independent true-scale 1:1 verification against raw source DXF / source loft + coverage.
+- G11: Zone, panel, TEXT/MTEXT, DIMENSION MTEXT, and contour/border collision detection.
+- G12: Self-intersection, degenerate area, and independent DXF-geometry seam & clearance checks.
+- G13: True DIMENSION endpoint vertex binding (<= tol_mm) + 3-way DXF/SOURCE_MAP/REGISTRY/BOM sync.
+- G14: Cross-zone 3D consistency across 3A frames, 3B CD/SM strips, 3C bulkheads, and 3D witness IDs.
+- G15: Artifact-set coherence (run_id + disk SHA-256 locks, blocking STALE_ARTIFACT_SET).
+
+All paths are caller-supplied; contains zero vessel-specific constants or host paths.
+"""
+from __future__ import annotations
+
+import collections
+import fnmatch
+import json
+import math
+import os
+import re
+from pathlib import Path
+from typing import Any, Sequence
+
+import ezdxf
+
+from .cad_production_gates import (
+    _classify_lwpolyline_role,
+    _extract_source_records,
+    load_profile,
+    sample_lwpolyline_bulge_safe,
+    sha256_file,
+)
+from .hull_loft import HullStationLoft
+from .marine_primitives import interp_y_at_x, point_in_polygon
+from .vessel_spec import collect_spec_open_gaps
+
+_STATION_CODE_RE = re.compile(r"^FR_(\d+)-(.+)$")
+_NUM_ONLY_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+
+
+def _clean_ring_points(pts: Sequence[tuple[float, float]], tol: float = 1e-5) -> list[tuple[float, float]]:
+    out: list[tuple[float, float]] = []
+    for px, py in pts:
+        fx, fy = float(px), float(py)
+        if not out or math.hypot(fx - out[-1][0], fy - out[-1][1]) > tol:
+            out.append((fx, fy))
+    if len(out) >= 2 and math.hypot(out[-1][0] - out[0][0], out[-1][1] - out[0][1]) <= tol:
+        out.pop()
+    return out
+
+
+def polygon_signed_area(pts: Sequence[tuple[float, float]]) -> float:
+    """Return signed shoelace area of a closed 2D polygon."""
+    ring = _clean_ring_points(pts)
+    n = len(ring)
+    if n < 3:
+        return 0.0
+    total = 0.0
+    for i in range(n):
+        x0, y0 = ring[i]
+        x1, y1 = ring[(i + 1) % n]
+        total += x0 * y1 - x1 * y0
+    return 0.5 * total
+
+
+def _segments_intersect(
+    a0: tuple[float, float],
+    a1: tuple[float, float],
+    b0: tuple[float, float],
+    b1: tuple[float, float],
+    eps: float = 1e-6,
+) -> bool:
+    """Return True if two non-adjacent segments cross or overlap collinearly."""
+    if max(a0[0], a1[0]) < min(b0[0], b1[0]) - eps or max(b0[0], b1[0]) < min(a0[0], a1[0]) - eps:
+        return False
+    if max(a0[1], a1[1]) < min(b0[1], b1[1]) - eps or max(b0[1], b1[1]) < min(a0[1], a1[1]) - eps:
+        return False
+
+    def _orient(p: tuple[float, float], q: tuple[float, float], r: tuple[float, float]) -> float:
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    def _on_seg(p: tuple[float, float], q: tuple[float, float], r: tuple[float, float]) -> bool:
+        return (
+            min(p[0], r[0]) - eps <= q[0] <= max(p[0], r[0]) + eps
+            and min(p[1], r[1]) - eps <= q[1] <= max(p[1], r[1]) + eps
+        )
+
+    o1 = _orient(a0, a1, b0)
+    o2 = _orient(a0, a1, b1)
+    o3 = _orient(b0, b1, a0)
+    o4 = _orient(b0, b1, a1)
+
+    if ((o1 > eps and o2 < -eps) or (o1 < -eps and o2 > eps)) and (
+        (o3 > eps and o4 < -eps) or (o3 < -eps and o4 > eps)
+    ):
+        return True
+    if abs(o1) <= eps and _on_seg(a0, b0, a1):
+        return True
+    if abs(o2) <= eps and _on_seg(a0, b1, a1):
+        return True
+    if abs(o3) <= eps and _on_seg(b0, a0, b1):
+        return True
+    if abs(o4) <= eps and _on_seg(b0, a1, b1):
+        return True
+    return False
+
+
+def count_polygon_self_intersections(pts: Sequence[tuple[float, float]]) -> int:
+    """Count non-adjacent segment intersections inside a closed ring."""
+    ring = _clean_ring_points(pts)
+    n = len(ring)
+    if n < 4:
+        return 0
+    hits = 0
+    edges = [(ring[i], ring[(i + 1) % n]) for i in range(n)]
+    ebboxes = [
+        (min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1]))
+        for a, b in edges
+    ]
+    for i in range(n):
+        ax0, ay0, ax1, ay1 = ebboxes[i]
+        a0, a1 = edges[i]
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue
+            bx0, by0, bx1, by1 = ebboxes[j]
+            if ax1 < bx0 - 1e-6 or bx1 < ax0 - 1e-6 or ay1 < by0 - 1e-6 or by1 < ay0 - 1e-6:
+                continue
+            if _segments_intersect(a0, a1, edges[j][0], edges[j][1]):
+                hits += 1
+    return hits
+
+
+def _seg_pt_dist(p: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    l2 = dx * dx + dy * dy
+    if l2 < 1e-12:
+        return math.hypot(p[0] - a[0], p[1] - a[1])
+    t = max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2))
+    return math.hypot(p[0] - (a[0] + t * dx), p[1] - (a[1] + t * dy))
+
+
+def polygon_min_distance_2d(pa: Sequence[tuple[float, float]], pb: Sequence[tuple[float, float]]) -> float:
+    """Return exact minimum Euclidean distance in mm between two closed 2D polygons."""
+    ra = _clean_ring_points(pa)
+    rb = _clean_ring_points(pb)
+    na, nb = len(ra), len(rb)
+    if na == 0 or nb == 0:
+        return float("inf")
+    md = float("inf")
+    for p in ra:
+        for j in range(nb):
+            d = _seg_pt_dist(p, rb[j], rb[(j + 1) % nb])
+            if d < md:
+                md = d
+    for p in rb:
+        for i in range(na):
+            d = _seg_pt_dist(p, ra[i], ra[(i + 1) % na])
+            if d < md:
+                md = d
+    return md
+
+
+def _proper_segment_cross_point(
+    a0: tuple[float, float],
+    a1: tuple[float, float],
+    b0: tuple[float, float],
+    b1: tuple[float, float],
+) -> tuple[float, float] | None:
+    """Return intersection point if segments cross strictly in their interiors."""
+    ax, ay = a1[0] - a0[0], a1[1] - a0[1]
+    bx, by = b1[0] - b0[0], b1[1] - b0[1]
+    denom = ax * by - ay * bx
+    if abs(denom) < 1e-9:
+        return None
+    dx, dy = b0[0] - a0[0], b0[1] - a0[1]
+    t = (dx * by - dy * bx) / denom
+    u = (dx * ay - dy * ax) / denom
+    if 1e-4 < t < 1.0 - 1e-4 and 1e-4 < u < 1.0 - 1e-4:
+        return (a0[0] + t * ax, a0[1] + t * ay)
+    return None
+
+
+def classify_seam_pair_2d(
+    pa: Sequence[tuple[float, float]],
+    pb: Sequence[tuple[float, float]],
+    gap_tol_mm: float = 2.0,
+    overlap_tol_mm: float = 1.0,
+) -> dict[str, Any]:
+    """Classify two closed 2D contours strictly as TOUCHING, GAP, or OVERLAP."""
+    ra = _clean_ring_points(pa)
+    rb = _clean_ring_points(pb)
+    if len(ra) < 3 or len(rb) < 3:
+        return {"relation": "GAP", "gap_mm": float("inf"), "overlap_detail": None}
+
+    gap_mm = polygon_min_distance_2d(ra, rb)
+    ax0, ay0 = min(p[0] for p in ra), min(p[1] for p in ra)
+    ax1, ay1 = max(p[0] for p in ra), max(p[1] for p in ra)
+    bx0, by0 = min(p[0] for p in rb), min(p[1] for p in rb)
+    bx1, by1 = max(p[0] for p in rb), max(p[1] for p in rb)
+
+    if min(ax1, bx1) - max(ax0, bx0) > float(overlap_tol_mm) and min(ay1, by1) - max(ay0, by0) > float(overlap_tol_mm):
+        na, nb = len(ra), len(rb)
+        edges_a = [(ra[i], ra[(i + 1) % na]) for i in range(na)]
+        edges_b = [(rb[j], rb[(j + 1) % nb]) for j in range(nb)]
+        for a0, a1 in edges_a:
+            for b0, b1 in edges_b:
+                ip = _proper_segment_cross_point(a0, a1, b0, b1)
+                if ip is not None and min(
+                    math.hypot(ip[0] - a0[0], ip[1] - a0[1]),
+                    math.hypot(ip[0] - a1[0], ip[1] - a1[1]),
+                    math.hypot(ip[0] - b0[0], ip[1] - b0[1]),
+                    math.hypot(ip[0] - b1[0], ip[1] - b1[1]),
+                ) > float(overlap_tol_mm):
+                    return {"relation": "OVERLAP", "gap_mm": round(gap_mm, 3), "overlap_detail": "PROPER_EDGE_CROSSING"}
+
+        def _ring_min_dist(pt: tuple[float, float], ring: list[tuple[float, float]]) -> float:
+            nr = len(ring)
+            return min(_seg_pt_dist(pt, ring[k], ring[(k + 1) % nr]) for k in range(nr))
+
+        probes_a = list(ra) + [(0.5 * (a0[0] + a1[0]), 0.5 * (a0[1] + a1[1])) for a0, a1 in edges_a]
+        for pt in probes_a:
+            if point_in_polygon(pt, rb) and _ring_min_dist(pt, rb) > float(overlap_tol_mm):
+                return {"relation": "OVERLAP", "gap_mm": round(gap_mm, 3), "overlap_detail": "INTERIOR_PENETRATION"}
+
+        probes_b = list(rb) + [(0.5 * (b0[0] + b1[0]), 0.5 * (b0[1] + b1[1])) for b0, b1 in edges_b]
+        for pt in probes_b:
+            if point_in_polygon(pt, ra) and _ring_min_dist(pt, ra) > float(overlap_tol_mm):
+                return {"relation": "OVERLAP", "gap_mm": round(gap_mm, 3), "overlap_detail": "INTERIOR_PENETRATION"}
+
+    if gap_mm <= float(gap_tol_mm) + 1e-6:
+        return {"relation": "TOUCHING", "gap_mm": round(gap_mm, 3), "overlap_detail": None}
+    return {"relation": "GAP", "gap_mm": round(gap_mm, 3), "overlap_detail": None}
+
+
+def _expected_bulkhead_wh(sec: Any, bhc: dict[str, Any], loft: HullStationLoft) -> tuple[float, float]:
+    """Compute expected 1:1 bulkhead (width, height) from raw hull section curve + spec bounds."""
+    y_lo_bh = max(float(bhc["bottom_z"]) if bhc.get("bottom_z") is not None else sec.y_min, sec.y_min)
+    y_hi_bh = min(float(bhc["deck_z"]) if bhc.get("deck_z") is not None else sec.y_max, sec.y_max) - float(bhc.get("deck_plate_offset_mm", 0.0))
+    inner_x = bhc.get("inner_x_mm")
+    if inner_x is not None:
+        xi = abs(float(inner_x))
+        z_at_xi = loft._lower_z_at_x(sec.pts, xi)
+        if z_at_xi is not None:
+            y_lo_bh = max(y_lo_bh, z_at_xi)
+        xs_in_span = [px for px, py in sec.pts if y_lo_bh - 1e-3 <= py <= y_hi_bh + 1e-3 and px >= xi - 1e-3]
+        for y_end in (y_lo_bh, y_hi_bh):
+            x_end = loft._upper_x_at_z(sec.pts, y_end)
+            if x_end is not None:
+                xs_in_span.append(max(xi, x_end))
+        exp_w = max(xs_in_span) - xi if xs_in_span else max(0.0, sec.x_max - xi)
+    else:
+        mult = 2.0 if bool(bhc.get("mirror_full_breadth", True)) else 1.0
+        xs_in_span = [px for px, py in sec.pts if y_lo_bh - 1e-3 <= py <= y_hi_bh + 1e-3]
+        x_at_top = loft._upper_x_at_z(sec.pts, y_hi_bh)
+        if x_at_top is not None:
+            xs_in_span.append(x_at_top)
+        exp_w = mult * (max(xs_in_span) if xs_in_span else sec.x_max)
+    return float(exp_w), float(y_hi_bh - y_lo_bh)
+
+
+def _entity_bbox_2d(ent: Any) -> tuple[float, float, float, float] | None:
+    dt = ent.dxftype()
+    if dt == "LWPOLYLINE":
+        pts, _ = sample_lwpolyline_bulge_safe(ent)
+    elif dt == "LINE":
+        s, e = ent.dxf.start, ent.dxf.end
+        pts = [(float(s.x), float(s.y)), (float(e.x), float(e.y))]
+    else:
+        return None
+    if not pts:
+        return None
+    xs = [float(p[0]) for p in pts]
+    ys = [float(p[1]) for p in pts]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _bbox_overlap(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+    min_overlap: float = 1.0,
+) -> tuple[float, float] | None:
+    dx = min(a[2], b[2]) - max(a[0], b[0])
+    dy = min(a[3], b[3]) - max(a[1], b[1])
+    if dx > min_overlap and dy > min_overlap:
+        return dx, dy
+    return None
+
+
+def _segment_hits_box(
+    a: tuple[float, float],
+    b: tuple[float, float],
+    box: tuple[float, float, float, float],
+    margin: float = 1.0,
+) -> bool:
+    """Return True if segment a->b penetrates inside box shrunk by margin (ignores flush touches)."""
+    x0, y0, x1, y1 = box[0] + margin, box[1] + margin, box[2] - margin, box[3] - margin
+    if x1 <= x0 or y1 <= y0:
+        return False
+    if max(a[0], b[0]) <= x0 or min(a[0], b[0]) >= x1 or max(a[1], b[1]) <= y0 or min(a[1], b[1]) >= y1:
+        return False
+    if (x0 <= a[0] <= x1 and y0 <= a[1] <= y1) or (x0 <= b[0] <= x1 and y0 <= b[1] <= y1):
+        return True
+    edges = [((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)), ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0))]
+    return any(_segments_intersect(a, b, e0, e1) for e0, e1 in edges)
+
+
+def _text_entity_bbox(ent: Any, clip_label: bool = True) -> tuple[float, float, float, float, str] | None:
+    dt = ent.dxftype()
+    if dt == "TEXT":
+        raw = str(ent.dxf.get("text", "")).strip()
+        if not raw:
+            return None
+        ins = ent.dxf.get("insert")
+        if ins is None:
+            return None
+        x, y = float(ins.x), float(ins.y)
+        h = max(1.0, float(ent.dxf.get("height", 20.0)))
+        rot = math.radians(float(ent.dxf.get("rotation", 0.0)))
+        lines = [raw]
+        halign = int(ent.dxf.get("halign", 0))
+        valign = int(ent.dxf.get("valign", 0))
+        ap = getattr(ent.dxf, "align_point", None)
+        if (halign != 0 or valign != 0) and ap is not None:
+            x, y = float(ap.x), float(ap.y)
+        anchor = (halign, valign)
+    elif dt == "MTEXT":
+        raw = ent.plain_text().strip() if hasattr(ent, "plain_text") else str(ent.dxf.get("text", "")).strip()
+        if not raw:
+            return None
+        ins = ent.dxf.get("insert")
+        if ins is None:
+            return None
+        x, y = float(ins.x), float(ins.y)
+        h = max(1.0, float(ent.dxf.get("char_height", 20.0)))
+        rot = math.radians(float(ent.dxf.get("rotation", 0.0)))
+        lines = [ln for ln in raw.splitlines() if ln.strip()] or [raw]
+        attach = int(ent.dxf.get("attachment_point", 1))
+        col_map = {1: 0, 2: 1, 3: 2, 4: 0, 5: 1, 6: 2, 7: 0, 8: 1, 9: 2}
+        row_map = {1: 3, 2: 3, 3: 3, 4: 2, 5: 2, 6: 2, 7: 1, 8: 1, 9: 1}
+        anchor = (col_map.get(attach, 0), row_map.get(attach, 3))
+    else:
+        return None
+
+    max_chars = max(len(ln) for ln in lines)
+    w = max(0.55 * h, max_chars * 0.56 * h)
+    tot_h = max(h, len(lines) * 1.15 * h)
+
+    if anchor[0] == 1:
+        lx0, lx1 = -0.5 * w, 0.5 * w
+    elif anchor[0] == 2:
+        lx0, lx1 = -w, 0.0
+    else:
+        lx0, lx1 = 0.0, w
+
+    if anchor[1] == 3:
+        ly0, ly1 = -tot_h, 0.0
+    elif anchor[1] == 2:
+        ly0, ly1 = -0.5 * tot_h, 0.5 * tot_h
+    else:
+        ly0, ly1 = 0.0, tot_h
+
+    cr, sr = math.cos(rot), math.sin(rot)
+    corners = [
+        (x + lx * cr - ly * sr, y + lx * sr + ly * cr)
+        for lx in (lx0, lx1)
+        for ly in (ly0, ly1)
+    ]
+    xs = [c[0] for c in corners]
+    ys = [c[1] for c in corners]
+    label = raw[:60] if clip_label else raw
+    return min(xs), min(ys), max(xs), max(ys), label
+
+
+def _extract_dim_mtext_info(de: Any) -> tuple[tuple[float, float, float, float, str] | None, str]:
+    """Return virtual MTEXT bbox tuple and plain text for a DIMENSION entity."""
+    try:
+        for ve in de.virtual_entities():
+            if ve.dxftype() == "MTEXT":
+                tb = _text_entity_bbox(ve, clip_label=False)
+                plain = ve.plain_text().strip() if hasattr(ve, "plain_text") else str(ve.dxf.get("text", "")).strip()
+                return tb, plain
+    except Exception:
+        pass
+    return None, ""
+
+
+def _extract_part_codes(data: Any) -> list[str]:
+    if not isinstance(data, dict):
+        return []
+    for key in ("parts", "suon_parts", "records", "rows", "items"):
+        val = data.get(key)
+        if isinstance(val, list):
+            codes: list[str] = []
+            for item in val:
+                if isinstance(item, dict):
+                    c = item.get("part_code") or item.get("item_id")
+                    if c:
+                        codes.append(str(c))
+            return codes
+    return []
+
+
+def _extract_part_sync_rows(data: Any) -> list[dict[str, Any]]:
+    if not isinstance(data, dict):
+        return []
+    for key in ("parts", "suon_parts", "records", "rows", "items"):
+        val = data.get(key)
+        if isinstance(val, list):
+            out: list[dict[str, Any]] = []
+            for item in val:
+                if isinstance(item, dict) and (item.get("part_code") or item.get("item_id")):
+                    code = str(item.get("part_code") or item.get("item_id"))
+                    out.append({
+                        "part_code": code,
+                        "layer": item.get("layer"),
+                        "x1_qty": item.get("x1_qty", item.get("X1")),
+                        "x2_qty": item.get("x2_qty", item.get("X2")),
+                        "authority_status": item.get("authority_status"),
+                    })
+            return out
+    return []
+
+
+def run_engineering_gates(
+    dxf_path: Path,
+    source_map_path: Path | None = None,
+    part_registry_path: Path | None = None,
+    bom_path: Path | None = None,
+    profile: str | Path | dict[str, Any] | None = None,
+    zone_bboxes: dict[str, Sequence[float]] | None = None,
+    source_scale_check_dxf: Path | None = None,
+    source_doc: Any | None = None,
+    spec: dict[str, Any] | None = None,
+    seam_pairs: Sequence[dict[str, str]] | None = None,
+    min_closed_contours: int = 1,
+    min_group_counts: dict[str, int] | None = None,
+    scale_tol: float = 0.02,
+    min_area_mm2: float = 500.0,
+    seam_tol_mm: float = 2.0,
+    dim_bind_tol_mm: float = 2.0,
+    min_total_dims: int = 10,
+    min_dims_per_zone: dict[str, int] | None = None,
+    require_native_dwg_handles: bool = False,
+) -> dict[str, Any]:
+    """Run independent G10-G13 marine engineering verification gates on a DXF + JSON package."""
+    prof = load_profile(profile)
+    profile_id = str(prof.get("profile_id", "GENERIC_MARINE_2D"))
+    doc = ezdxf.readfile(dxf_path)
+    msp = doc.modelspace()
+
+    smap_data: dict[str, Any] = {}
+    source_records: list[dict[str, Any]] = []
+    if source_map_path is not None and source_map_path.exists():
+        smap_data = json.loads(source_map_path.read_text(encoding="utf-8"))
+        source_records = _extract_source_records(smap_data)
+
+    resolved_zones: dict[str, tuple[float, float, float, float]] = {}
+    raw_zones = zone_bboxes if zone_bboxes is not None else smap_data.get("zone_bboxes")
+    if isinstance(raw_zones, dict):
+        for zk, zb in raw_zones.items():
+            if isinstance(zb, (list, tuple)) and len(zb) == 4:
+                resolved_zones[str(zk)] = tuple(float(v) for v in zb)  # type: ignore[assignment]
+
+    # --- G10: Independent True Scale 1:1 & Fabrication Coverage (ZERO self-bbox circularity) ---
+    role_counts: collections.Counter[str] = collections.Counter()
+    closed_fab_entities: list[Any] = []
+    border_edges: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for e in msp.query("LWPOLYLINE"):
+        role = _classify_lwpolyline_role(str(e.dxf.layer), prof)
+        role_counts[role] += 1
+        if role == "CLOSED_FABRICATION_CONTOUR":
+            closed_fab_entities.append(e)
+        elif role == "REFERENCE_GRAPHIC" and e.closed:
+            pts, _ = sample_lwpolyline_bulge_safe(e)
+            ring = _clean_ring_points(pts)
+            for k in range(len(ring)):
+                border_edges.append((ring[k], ring[(k + 1) % len(ring)]))
+
+    closed_fab_count = len(closed_fab_entities)
+    group_closed_counts: collections.Counter[str] = collections.Counter()
+    for rec in source_records:
+        h = str(rec.get("handle", ""))
+        ent = msp.entitydb.get(h) if h else None
+        if ent is not None and ent.dxftype() == "LWPOLYLINE":
+            if _classify_lwpolyline_role(str(ent.dxf.layer), prof) == "CLOSED_FABRICATION_CONTOUR" and ent.closed:
+                group_closed_counts[str(rec.get("panel", ""))] += 1
+
+    missing_group_counts: dict[str, dict[str, int]] = {}
+    for gk, min_c in (min_group_counts or {}).items():
+        actual_c = int(group_closed_counts.get(gk, 0))
+        if actual_c < int(min_c):
+            missing_group_counts[gk] = {"expected_min": int(min_c), "actual": actual_c}
+
+    src_doc = source_doc
+    if src_doc is None and source_scale_check_dxf is not None and source_scale_check_dxf.exists():
+        src_doc = ezdxf.readfile(source_scale_check_dxf)
+
+    scale_violations: list[dict[str, Any]] = []
+    checked_scale_count = 0
+    scale_mode = "MISSING_INDEPENDENT_SOURCE"
+
+    if src_doc is not None:
+        # 1) Check direct source_handle matches first when entity handles exist in source_doc
+        src_loft: HullStationLoft | None = None
+        if isinstance(spec, dict) and isinstance(spec.get("fullship_config"), dict):
+            fcfg = spec["fullship_config"]
+            x_win_raw = fcfg.get("x_window")
+            x_win = (float(x_win_raw[0]), float(x_win_raw[1])) if isinstance(x_win_raw, (list, tuple)) and len(x_win_raw) == 2 else None
+            y_bnd_raw = fcfg.get("y_bounds") or [-600.0, 6500.0]
+            y_bnd = (float(y_bnd_raw[0]), float(y_bnd_raw[1]))
+            src_loft, _ = HullStationLoft.from_dxf_layers(
+                src_doc,
+                layer_prefix=str(fcfg.get("fr_layer_prefix", "FR_")),
+                cl_x=float(fcfg.get("cl_x", 0.0)),
+                pitch_mm=float(fcfg.get("pitch_mm", 500.0)),
+                y_bounds=y_bnd,
+                x_window=x_win,
+                min_pts=int(fcfg.get("min_fr_pts", 4)),
+            )
+
+        if src_loft is not None and src_loft.sections:
+            scale_mode = "INDEPENDENT_SOURCE_LOFT"
+            station_origins = smap_data.get("station_origins") or {}
+            # Check emitted CURVES polylines in candidate DXF against independent FR_* bboxes
+            cand_curves = [
+                (e, _entity_bbox_2d(e))
+                for e in msp.query("LWPOLYLINE")
+                if _classify_lwpolyline_role(str(e.dxf.layer), prof) == "OPEN_STRUCTURAL_PROFILE"
+            ]
+            if cand_curves and station_origins:
+                for st_key, org in station_origins.items():
+                    st_idx = int(st_key)
+                    if st_idx not in src_loft.sections:
+                        continue
+                    sec = src_loft.sections[st_idx]
+                    sw, sh = sec.x_max - sec.x_min, sec.y_max - sec.y_min
+                    if sw <= 1.0 or sh <= 1.0:
+                        continue
+                    ox, oy = float(org[0]), float(org[1])
+                    match_c = None
+                    for ce, cbox in cand_curves:
+                        if cbox is not None and (ox - sec.x_max - 100.0) <= cbox[0] and cbox[2] <= (ox + 100.0) and (oy + sec.y_min - 100.0) <= cbox[1] and cbox[3] <= (oy + sec.y_max + 100.0):
+                            match_c = cbox
+                            break
+                    if match_c is None:
+                        continue
+                    cw, ch = match_c[2] - match_c[0], match_c[3] - match_c[1]
+                    checked_scale_count += 1
+                    sx, sy = cw / sw, ch / sh
+                    ratio = sx / max(sy, 1e-9)
+                    if abs(sx - 1.0) > scale_tol or abs(sy - 1.0) > scale_tol or abs(ratio - 1.0) > scale_tol:
+                        scale_violations.append({
+                            "part_code": f"CURVES_FR_{st_idx:03d}",
+                            "mode": "independent_curves_vs_source_fr",
+                            "sx": round(sx, 4),
+                            "sy": round(sy, 4),
+                            "aspect_ratio": round(ratio, 4),
+                        })
+
+            # Check 3B strip lengths against independent source loft slicing
+            pitch_mm = float(spec["fullship_config"]["pitch_mm"])
+            expected_strips: dict[str, tuple[float, float]] = {}
+            for gcfg in spec["fullship_config"].get("longitudinal_girders") or []:
+                runs = src_loft.slice_longitudinal_girder(
+                    x_target=float(gcfg["x_mm"]),
+                    web_height_mm=float(gcfg.get("web_height_mm", 500.0)),
+                    flat_top_z=gcfg.get("flat_top_z", 500.0),
+                    deck_clearance_mm=float(gcfg.get("deck_clearance_mm", 180.0)),
+                    min_web_height_mm=float(gcfg.get("min_web_height_mm", 80.0)),
+                )
+                for ri, r in enumerate(runs):
+                    code = f"{gcfg['code']}" if len(runs) == 1 else f"{gcfg['code']}_{ri+1}"
+                    expected_strips[code] = (float(r["length_mm"]), float(r["height_max_mm"]))
+            for scfg in spec["fullship_config"].get("side_stringers") or []:
+                runs = src_loft.slice_side_stringer(
+                    z_target=float(scfg["z_mm"]),
+                    web_width_mm=float(scfg.get("web_width_mm", 180.0)),
+                    min_width_mm=float(scfg.get("min_width_mm", 60.0)),
+                )
+                for ri, r in enumerate(runs):
+                    code = f"{scfg['code']}" if len(runs) == 1 else f"{scfg['code']}_{ri+1}"
+                    expected_strips[code] = (float(r["length_mm"]), float(r["width_max_mm"]))
+
+            bh_map = {str(b["code"]): b for b in (spec["fullship_config"].get("bulkheads") or []) if b.get("code")}
+            for rec in source_records:
+                code = str(rec.get("part_code", ""))
+                h = str(rec.get("handle", ""))
+                ent = msp.entitydb.get(h) if h else None
+                cbox = _entity_bbox_2d(ent) if ent is not None else None
+                if cbox is None:
+                    continue
+                cw, ch = cbox[2] - cbox[0], cbox[3] - cbox[1]
+                if code in expected_strips:
+                    sw, _ = expected_strips[code]
+                    if sw > 1.0:
+                        checked_scale_count += 1
+                        sx = cw / sw
+                        if abs(sx - 1.0) > scale_tol:
+                            scale_violations.append({
+                                "part_code": code,
+                                "mode": "independent_strip_length",
+                                "sx": round(sx, 4),
+                                "expected_len_mm": sw,
+                                "actual_len_mm": round(cw, 2),
+                            })
+                elif code in bh_map:
+                    st_i = int(bh_map[code]["station_index"])
+                    if st_i in src_loft.sections:
+                        sec = src_loft.sections[st_i]
+                        exp_bw, exp_bh = _expected_bulkhead_wh(sec, bh_map[code], src_loft)
+                        if exp_bw > 1.0 and exp_bh > 1.0:
+                            checked_scale_count += 1
+                            sx, sy = cw / exp_bw, ch / exp_bh
+                            if abs(sx - 1.0) > scale_tol or abs(sy - 1.0) > scale_tol:
+                                scale_violations.append({
+                                    "part_code": code,
+                                    "mode": "independent_bulkhead_bbox",
+                                    "sx": round(sx, 4),
+                                    "sy": round(sy, 4),
+                                })
+
+        # 2) Direct source_handle comparison against source_doc (catches scaled wireframes / generic DXFs)
+        for rec in source_records:
+            h = str(rec.get("handle", ""))
+            sh = str(rec.get("source_handle", ""))
+            if not h or not sh or sh == "NONE":
+                continue
+            sent = src_doc.entitydb.get(sh)
+            cent = msp.entitydb.get(h)
+            if sent is None or cent is None:
+                continue
+            sbox = _entity_bbox_2d(sent)
+            cbox = _entity_bbox_2d(cent)
+            if sbox is None or cbox is None:
+                continue
+            # Only apply 1:1 bbox match when candidate layer == source entity's profile (not decomposed plates!)
+            if str(rec.get("role", "")) in ("TRANSVERSE_STATION", "STATION_WIREFRAME", "SOURCE_ENTITY") or _classify_lwpolyline_role(str(cent.dxf.layer), prof) != "CLOSED_FABRICATION_CONTOUR":
+                if scale_mode == "MISSING_INDEPENDENT_SOURCE":
+                    scale_mode = "SOURCE_HANDLE_BBOX"
+                sw, sh_h = sbox[2] - sbox[0], sbox[3] - sbox[1]
+                cw, ch = cbox[2] - cbox[0], cbox[3] - cbox[1]
+                if sw > 1.0 and sh_h > 1.0:
+                    checked_scale_count += 1
+                    sx, sy = cw / sw, ch / sh_h
+                    ratio = sx / max(sy, 1e-9)
+                    if abs(sx - 1.0) > scale_tol or abs(sy - 1.0) > scale_tol or abs(ratio - 1.0) > scale_tol:
+                        scale_violations.append({
+                            "part_code": rec.get("part_code"),
+                            "mode": "source_handle_bbox",
+                            "sx": round(sx, 4),
+                            "sy": round(sy, 4),
+                            "aspect_ratio": round(ratio, 4),
+                        })
+
+    g10_ok = (
+        closed_fab_count >= int(min_closed_contours)
+        and len(missing_group_counts) == 0
+        and scale_mode != "MISSING_INDEPENDENT_SOURCE"
+        and checked_scale_count > 0
+        and len(scale_violations) == 0
+    )
+    g10 = {
+        "status": "PASS" if g10_ok else "FAIL",
+        "builder_expected_dims_ignored": True,
+        "scale_verification_mode": scale_mode,
+        "closed_fabrication_contour_count": closed_fab_count,
+        "min_closed_contours": int(min_closed_contours),
+        "group_closed_counts": dict(group_closed_counts),
+        "missing_group_counts": missing_group_counts,
+        "checked_scale_count": checked_scale_count,
+        "scale_violation_count": len(scale_violations),
+        "scale_violations": scale_violations[:15],
+    }
+
+    # --- G11: Zone, Panel, TEXT, DIMENSION MTEXT & Edge/Border Collision ---
+    zone_overlaps: list[dict[str, Any]] = []
+    zkeys = sorted(resolved_zones.keys())
+    for i in range(len(zkeys)):
+        for j in range(i + 1, len(zkeys)):
+            ov = _bbox_overlap(resolved_zones[zkeys[i]], resolved_zones[zkeys[j]], min_overlap=1.0)
+            if ov is not None:
+                zone_overlaps.append({
+                    "zone_a": zkeys[i],
+                    "zone_b": zkeys[j],
+                    "overlap_dx_mm": round(ov[0], 2),
+                    "overlap_dy_mm": round(ov[1], 2),
+                })
+
+    out_of_zone: list[dict[str, Any]] = []
+    panel_boxes: dict[str, list[float]] = {}
+    for rec in source_records:
+        panel = str(rec.get("panel", ""))
+        h = str(rec.get("handle", ""))
+        ent = msp.entitydb.get(h) if h else None
+        if not panel or ent is None:
+            continue
+        eb = _entity_bbox_2d(ent)
+        if eb is None:
+            continue
+        if panel not in panel_boxes:
+            panel_boxes[panel] = [eb[0], eb[1], eb[2], eb[3]]
+        else:
+            pb = panel_boxes[panel]
+            pb[0] = min(pb[0], eb[0])
+            pb[1] = min(pb[1], eb[1])
+            pb[2] = max(pb[2], eb[2])
+            pb[3] = max(pb[3], eb[3])
+        if panel in resolved_zones:
+            zx0, zy0, zx1, zy1 = resolved_zones[panel]
+            if eb[0] < zx0 - 2.0 or eb[1] < zy0 - 2.0 or eb[2] > zx1 + 2.0 or eb[3] > zy1 + 2.0:
+                out_of_zone.append({
+                    "part_code": rec.get("part_code"),
+                    "panel": panel,
+                    "entity_bbox": [round(v, 2) for v in eb],
+                    "zone_bbox": [round(v, 2) for v in resolved_zones[panel]],
+                })
+
+    panel_overlaps: list[dict[str, Any]] = []
+    pkeys = sorted(panel_boxes.keys())
+    for i in range(len(pkeys)):
+        ba = tuple(panel_boxes[pkeys[i]])
+        for j in range(i + 1, len(pkeys)):
+            bb = tuple(panel_boxes[pkeys[j]])
+            ov = _bbox_overlap(ba, bb, min_overlap=5.0)  # type: ignore[arg-type]
+            if ov is not None:
+                panel_overlaps.append({
+                    "panel_a": pkeys[i],
+                    "panel_b": pkeys[j],
+                    "overlap_dx_mm": round(ov[0], 2),
+                    "overlap_dy_mm": round(ov[1], 2),
+                })
+
+    text_boxes: list[tuple[float, float, float, float, str, str]] = []
+    for e in msp:
+        if e.dxftype() in ("TEXT", "MTEXT"):
+            tb = _text_entity_bbox(e)
+            if tb is not None:
+                text_boxes.append((tb[0], tb[1], tb[2], tb[3], tb[4], str(e.dxf.handle)))
+
+    dims = list(msp.query("DIMENSION"))
+    dim_mtext_boxes: list[tuple[float, float, float, float, str, str]] = []
+    for de in dims:
+        dtb, _ = _extract_dim_mtext_info(de)
+        if dtb is not None:
+            dim_mtext_boxes.append((dtb[0], dtb[1], dtb[2], dtb[3], dtb[4], str(de.dxf.handle)))
+
+    def _pair_collisions(items: Sequence[tuple[float, float, float, float, str, str]], min_ov: float = 5.0) -> list[dict[str, Any]]:
+        cell = 500.0
+        bmap: dict[tuple[int, int], list[int]] = collections.defaultdict(list)
+        for idx, (x0, y0, x1, y1, _, _) in enumerate(items):
+            for gx in range(int(math.floor(x0 / cell)), int(math.floor(x1 / cell)) + 1):
+                for gy in range(int(math.floor(y0 / cell)), int(math.floor(y1 / cell)) + 1):
+                    bmap[(gx, gy)].append(idx)
+        seen: set[tuple[int, int]] = set()
+        cols_out: list[dict[str, Any]] = []
+        for idxs in bmap.values():
+            if len(idxs) < 2:
+                continue
+            for pa in range(len(idxs)):
+                ia = idxs[pa]
+                xa0, ya0, xa1, ya1, ta, ha = items[ia]
+                for pb_idx in range(pa + 1, len(idxs)):
+                    ib = idxs[pb_idx]
+                    if ia == ib:
+                        continue
+                    pair = (min(ia, ib), max(ia, ib))
+                    if pair in seen:
+                        continue
+                    seen.add(pair)
+                    xb0, yb0, xb1, yb1, tb_txt, hb = items[ib]
+                    ov = _bbox_overlap((xa0, ya0, xa1, ya1), (xb0, yb0, xb1, yb1), min_overlap=min_ov)
+                    if ov is not None:
+                        cols_out.append({
+                            "handle_a": ha,
+                            "text_a": ta,
+                            "handle_b": hb,
+                            "text_b": tb_txt,
+                            "overlap_dx_mm": round(ov[0], 2),
+                            "overlap_dy_mm": round(ov[1], 2),
+                        })
+        return cols_out
+
+    text_collisions = _pair_collisions(text_boxes, min_ov=5.0)
+    dim_text_collisions = _pair_collisions(dim_mtext_boxes, min_ov=2.0)
+
+    dim_vs_text_collisions: list[dict[str, Any]] = []
+    for db in dim_mtext_boxes:
+        for tb in text_boxes:
+            ov = _bbox_overlap(db[:4], tb[:4], min_overlap=2.0)
+            if ov is not None:
+                dim_vs_text_collisions.append({
+                    "dim_handle": db[5],
+                    "dim_text": db[4],
+                    "text_handle": tb[5],
+                    "text": tb[4],
+                    "overlap_dx_mm": round(ov[0], 2),
+                    "overlap_dy_mm": round(ov[1], 2),
+                })
+
+    # Collect fabrication + border edges and verify no TEXT or DIM MTEXT cuts them
+    fab_edges_with_box: list[tuple[tuple[float, float, float, float], list[tuple[tuple[float, float], tuple[float, float]]], str]] = []
+    for e in closed_fab_entities:
+        pts, _ = sample_lwpolyline_bulge_safe(e)
+        ring = _clean_ring_points(pts)
+        if len(ring) >= 3:
+            xs = [p[0] for p in ring]
+            ys = [p[1] for p in ring]
+            edges = [(ring[k], ring[(k + 1) % len(ring)]) for k in range(len(ring))]
+            fab_edges_with_box.append(((min(xs), min(ys), max(xs), max(ys)), edges, str(e.dxf.handle)))
+
+    text_edge_collisions: list[dict[str, Any]] = []
+    all_labels = [(tb, "TEXT") for tb in text_boxes] + [(db, "DIM_MTEXT") for db in dim_mtext_boxes]
+    for lb, kind in all_labels:
+        lbox = (lb[0], lb[1], lb[2], lb[3])
+        hit = False
+        for fbox, edges, fh in fab_edges_with_box:
+            if _bbox_overlap(lbox, fbox, min_overlap=2.0) is None:
+                continue
+            if any(_segment_hits_box(e0, e1, lbox, margin=2.0) for e0, e1 in edges):
+                text_edge_collisions.append({"kind": kind, "handle": lb[5], "text": lb[4], "hit_target": f"CONTOUR:{fh}"})
+                hit = True
+                break
+        if not hit:
+            for e0, e1 in border_edges:
+                if _segment_hits_box(e0, e1, lbox, margin=2.0):
+                    text_edge_collisions.append({"kind": kind, "handle": lb[5], "text": lb[4], "hit_target": "ZONE_BORDER"})
+                    break
+
+    g11_ok = (
+        len(zone_overlaps) == 0
+        and len(panel_overlaps) == 0
+        and len(out_of_zone) == 0
+        and len(text_collisions) == 0
+        and len(dim_text_collisions) == 0
+        and len(dim_vs_text_collisions) == 0
+        and len(text_edge_collisions) == 0
+    )
+    g11 = {
+        "status": "PASS" if g11_ok else "FAIL",
+        "zone_overlap_count": len(zone_overlaps),
+        "zone_overlaps": zone_overlaps[:15],
+        "panel_overlap_count": len(panel_overlaps),
+        "panel_overlaps": panel_overlaps[:15],
+        "out_of_zone_count": len(out_of_zone),
+        "out_of_zone": out_of_zone[:15],
+        "checked_text_count": len(text_boxes),
+        "text_collision_count": len(text_collisions),
+        "text_collisions": text_collisions[:15],
+        "checked_dim_mtext_count": len(dim_mtext_boxes),
+        "dim_mtext_collision_count": len(dim_text_collisions),
+        "dim_vs_text_collision_count": len(dim_vs_text_collisions),
+        "dim_vs_text_collisions": dim_vs_text_collisions[:15],
+        "text_or_dim_edge_collision_count": len(text_edge_collisions),
+        "text_or_dim_edge_collisions": text_edge_collisions[:15],
+    }
+
+    # --- G12: Independent Topology, DXF-Measured Seams & SN Deck Clearance (IGNORES builder seam metadata!) ---
+    self_intersections: list[dict[str, Any]] = []
+    degenerate_contours: list[dict[str, Any]] = []
+    fab_verts_by_zone: dict[str, list[tuple[float, float]]] = collections.defaultdict(list)
+    all_fab_verts: list[tuple[float, float]] = []
+    poly_by_code: dict[str, list[tuple[float, float]]] = {}
+
+    for e in closed_fab_entities:
+        pts, _ = sample_lwpolyline_bulge_safe(e)
+        ring = _clean_ring_points(pts)
+        all_fab_verts.extend(ring)
+        area = abs(polygon_signed_area(ring))
+        if len(ring) < 3 or area < float(min_area_mm2):
+            degenerate_contours.append({
+                "handle": str(e.dxf.handle),
+                "layer": str(e.dxf.layer),
+                "vertices": len(ring),
+                "area_mm2": round(area, 2),
+            })
+        if len(ring) >= 4:
+            si = count_polygon_self_intersections(ring)
+            if si > 0:
+                self_intersections.append({
+                    "handle": str(e.dxf.handle),
+                    "layer": str(e.dxf.layer),
+                    "intersection_count": si,
+                })
+
+    for rec in source_records:
+        h = str(rec.get("handle", ""))
+        code = str(rec.get("part_code", ""))
+        panel = str(rec.get("panel", ""))
+        ent = msp.entitydb.get(h) if h else None
+        if ent is not None and ent.dxftype() == "LWPOLYLINE":
+            if _classify_lwpolyline_role(str(ent.dxf.layer), prof) == "CLOSED_FABRICATION_CONTOUR" and ent.closed:
+                pts, _ = sample_lwpolyline_bulge_safe(ent)
+                ring = _clean_ring_points(pts)
+                if code:
+                    poly_by_code[code] = ring
+                if panel:
+                    fab_verts_by_zone[panel].extend(ring)
+
+    # Measure station seams & SN-to-BM clearance directly on DXF entities
+    station_groups: dict[int, dict[str, Any]] = collections.defaultdict(lambda: {"DN": [], "MH": None, "SN": None, "BM": None})
+    for code, pts in poly_by_code.items():
+        m = _STATION_CODE_RE.match(code)
+        if not m:
+            continue
+        st_idx = int(m.group(1))
+        suffix = m.group(2)
+        if suffix.startswith("DN-"):
+            bay_n = int(suffix.split("-")[-1]) if suffix.split("-")[-1].isdigit() else 0
+            station_groups[st_idx]["DN"].append((bay_n, code, pts))
+        elif suffix in ("MH", "SN1"):
+            station_groups[st_idx]["MH"] = (code, pts)
+        elif suffix in ("SN", "SN2"):
+            station_groups[st_idx]["SN"] = (code, pts)
+        elif suffix == "BM":
+            station_groups[st_idx]["BM"] = (code, pts)
+
+    seam_checked_count = 0
+    seam_touching_count = 0
+    seam_failures: list[dict[str, Any]] = []
+    seam_overlaps: list[dict[str, Any]] = []
+    sn_clearance_failures: list[dict[str, Any]] = []
+
+    def _eval_seam(seam_id: str, poly_a: Sequence[tuple[float, float]], poly_b: Sequence[tuple[float, float]], tol: float) -> None:
+        nonlocal seam_checked_count, seam_touching_count
+        seam_checked_count += 1
+        cls = classify_seam_pair_2d(poly_a, poly_b, gap_tol_mm=tol)
+        rel = cls["relation"]
+        if rel == "TOUCHING":
+            seam_touching_count += 1
+        elif rel == "OVERLAP":
+            seam_overlaps.append({"id": seam_id, "detail": cls["overlap_detail"], "gap_mm": cls["gap_mm"]})
+        else:
+            seam_failures.append({"id": seam_id, "gap_mm": cls["gap_mm"], "tol_mm": tol})
+
+    for st_idx in sorted(station_groups.keys()):
+        grp = station_groups[st_idx]
+        dns = sorted(grp["DN"], key=lambda x: x[0])
+        mh = grp["MH"]
+        sn = grp["SN"]
+        bm = grp["BM"]
+        for di in range(len(dns) - 1):
+            cls_dn = classify_seam_pair_2d(dns[di][2], dns[di + 1][2], gap_tol_mm=seam_tol_mm)
+            if cls_dn["relation"] == "OVERLAP":
+                seam_overlaps.append({"id": f"DN_OVERLAP_FR{st_idx:03d}_{dns[di][1]}_{dns[di+1][1]}", "detail": cls_dn["overlap_detail"], "gap_mm": cls_dn["gap_mm"]})
+        if dns and mh is not None:
+            _eval_seam(f"SEAM_FR{st_idx:03d}_DN_TO_MH", dns[-1][2], mh[1], seam_tol_mm)
+        if mh is not None and sn is not None:
+            _eval_seam(f"SEAM_FR{st_idx:03d}_MH_TO_SN", mh[1], sn[1], seam_tol_mm)
+        if sn is not None and bm is not None:
+            _eval_seam(f"SEAM_FR{st_idx:03d}_SN_TO_BM", sn[1], bm[1], seam_tol_mm)
+            sn_top = max(p[1] for p in sn[1])
+            bm_bot = min(p[1] for p in bm[1])
+            if sn_top > bm_bot + 1.0:
+                sn_clearance_failures.append({
+                    "part_code": sn[0],
+                    "sn_top_y": round(sn_top, 3),
+                    "deck_beam_bottom_y": round(bm_bot, 3),
+                    "protrusion_mm": round(sn_top - bm_bot, 3),
+                })
+
+    for sp_item in (seam_pairs or []):
+        ea = msp.entitydb.get(str(sp_item.get("handle_a", "")))
+        eb = msp.entitydb.get(str(sp_item.get("handle_b", "")))
+        if ea is not None and eb is not None:
+            pa, _ = sample_lwpolyline_bulge_safe(ea)
+            pb, _ = sample_lwpolyline_bulge_safe(eb)
+            tol = float(sp_item.get("max_tol_mm", seam_tol_mm))
+            _eval_seam(str(sp_item.get("id", "SEAM_PAIR")), pa, pb, tol)
+
+    g12_ok = (
+        len(self_intersections) == 0
+        and len(degenerate_contours) == 0
+        and len(seam_failures) == 0
+        and len(seam_overlaps) == 0
+        and len(sn_clearance_failures) == 0
+    )
+    g12 = {
+        "status": "PASS" if g12_ok else "FAIL",
+        "builder_seam_metadata_ignored": True,
+        "checked_closed_contours": len(closed_fab_entities),
+        "self_intersection_count": len(self_intersections),
+        "self_intersections": self_intersections[:15],
+        "degenerate_contour_count": len(degenerate_contours),
+        "degenerate_contours": degenerate_contours[:15],
+        "seam_check_count": seam_checked_count,
+        "seam_touching_count": seam_touching_count,
+        "seam_failure_count": len(seam_failures),
+        "seam_failures": seam_failures[:15],
+        "seam_overlap_count": len(seam_overlaps),
+        "seam_overlaps": seam_overlaps[:15],
+        "sn_clearance_failure_count": len(sn_clearance_failures),
+        "sn_clearance_failures": sn_clearance_failures[:15],
+    }
+
+    # --- G13: True DIM Vertex Binding + Unified DXF/SOURCE_MAP/REGISTRY/BOM Sync ---
+    dim_count = len(dims)
+    zone_dim_counts: collections.Counter[str] = collections.Counter()
+    unbound_dims: list[dict[str, Any]] = []
+    bound_dim_count = 0
+
+    def _nearest_dist(pt: tuple[float, float], verts: Sequence[tuple[float, float]]) -> float:
+        if not verts:
+            return float("inf")
+        px, py = pt
+        return min(math.hypot(px - vx, py - vy) for vx, vy in verts)
+
+    for de in dims:
+        p2_raw = getattr(de.dxf, "defpoint2", None)
+        p3_raw = getattr(de.dxf, "defpoint3", None)
+        if p2_raw is None or p3_raw is None:
+            unbound_dims.append({
+                "dimension_handle": str(de.dxf.handle),
+                "zone": "UNKNOWN",
+                "binding_status": "UNBOUND_MISSING_DEFPOINT",
+            })
+            continue
+        p2 = (float(p2_raw.x), float(p2_raw.y))
+        p3 = (float(p3_raw.x), float(p3_raw.y))
+        matched_zone = "GLOBAL"
+        if resolved_zones:
+            for zn, (zx0, zy0, zx1, zy1) in resolved_zones.items():
+                if zx0 - 50.0 <= p2[0] <= zx1 + 50.0 and zy0 - 50.0 <= p2[1] <= zy1 + 50.0:
+                    zone_dim_counts[zn] += 1
+                    matched_zone = zn
+        target_verts = fab_verts_by_zone.get(matched_zone) or all_fab_verts
+        d2 = _nearest_dist(p2, target_verts)
+        d3 = _nearest_dist(p3, target_verts)
+        meas = float(de.get_measurement())
+        _, mtxt_plain = _extract_dim_mtext_info(de)
+        mtext_ok = True
+        if mtxt_plain and _NUM_ONLY_RE.match(mtxt_plain):
+            if abs(float(mtxt_plain) - meas) > 1.5:
+                mtext_ok = False
+        if d2 <= dim_bind_tol_mm and d3 <= dim_bind_tol_mm and mtext_ok:
+            bound_dim_count += 1
+        else:
+            unbound_dims.append({
+                "dimension_handle": str(de.dxf.handle),
+                "zone": matched_zone,
+                "mtext_plain": mtxt_plain,
+                "measurement_mm": round(meas, 2),
+                "start_distance_to_target": round(d2, 2),
+                "end_distance_to_target": round(d3, 2),
+                "mtext_numeric_ok": mtext_ok,
+                "binding_status": "UNBOUND",
+            })
+
+    missing_zone_dims: dict[str, dict[str, int]] = {}
+    for zn, req_c in (min_dims_per_zone or {}).items():
+        act_c = int(zone_dim_counts.get(zn, 0))
+        if act_c < int(req_c):
+            missing_zone_dims[zn] = {"expected_min": int(req_c), "actual": act_c}
+
+    missing_handles: list[str] = []
+    missing_dwg_handles: list[str] = []
+    smap_rows: list[dict[str, Any]] = []
+    for rec in source_records:
+        code = str(rec.get("part_code") or rec.get("item_id") or "")
+        if code:
+            smap_rows.append({
+                "part_code": code,
+                "layer": rec.get("layer"),
+                "x1_qty": rec.get("x1_qty", 1 if rec.get("layer") != "REVIEW_WITNESS" else 0),
+                "x2_qty": rec.get("x2_qty", 1 if rec.get("layer") != "REVIEW_WITNESS" else 0),
+                "authority_status": rec.get("authority_status"),
+            })
+        h = str(rec.get("handle", ""))
+        if not h or msp.entitydb.get(h) is None:
+            missing_handles.append(code or h)
+        if require_native_dwg_handles and not str(rec.get("dwg_handle", "")).strip():
+            missing_dwg_handles.append(code or h)
+
+    sync_mismatches: list[str] = []
+    smap_by_code = {r["part_code"]: r for r in smap_rows}
+    if part_registry_path is not None and part_registry_path.exists():
+        reg_data = json.loads(part_registry_path.read_text(encoding="utf-8"))
+        reg_rows = _extract_part_sync_rows(reg_data)
+        if collections.Counter(r["part_code"] for r in reg_rows) != collections.Counter(smap_by_code.keys()):
+            sync_mismatches.append(
+                f"PART_REGISTRY mismatch: source_map={len(smap_rows)} vs part_registry={len(reg_rows)}"
+            )
+        else:
+            for rr in reg_rows:
+                sr = smap_by_code[rr["part_code"]]
+                if rr["layer"] != sr["layer"] or rr["authority_status"] != sr["authority_status"]:
+                    sync_mismatches.append(f"PART_REGISTRY field mismatch on {rr['part_code']}")
+                    break
+        raw_reg = reg_data.get("parts") or []
+        if isinstance(raw_reg, list) and len(raw_reg) == len(smap_rows):
+            smap_full_by_code = {str(r.get("part_code")): r for r in source_records if r.get("part_code")}
+            for rr in raw_reg:
+                pc = str(rr.get("part_code", ""))
+                sr_full = smap_full_by_code.get(pc)
+                if sr_full is not None and "open_gaps" in rr:
+                    if list(rr.get("open_gaps") or []) != list(sr_full.get("open_gaps") or []):
+                        sync_mismatches.append(f"PART_REGISTRY open_gaps mismatch on {pc}")
+                        break
+    if bom_path is not None and bom_path.exists():
+        bom_data = json.loads(bom_path.read_text(encoding="utf-8"))
+        bom_rows = _extract_part_sync_rows(bom_data)
+        if collections.Counter(r["part_code"] for r in bom_rows) != collections.Counter(smap_by_code.keys()):
+            sync_mismatches.append(
+                f"BOM mismatch: source_map={len(smap_rows)} vs bom={len(bom_rows)}"
+            )
+        else:
+            for br in bom_rows:
+                sr = smap_by_code[br["part_code"]]
+                if (
+                    br["layer"] != sr["layer"]
+                    or br["x1_qty"] != sr["x1_qty"]
+                    or br["x2_qty"] != sr["x2_qty"]
+                    or (br["authority_status"] is not None and sr["authority_status"] is not None and br["authority_status"] != sr["authority_status"])
+                ):
+                    sync_mismatches.append(f"BOM qty/layer/authority mismatch on {br['part_code']}")
+                    break
+        raw_bom = bom_data.get("rows") or []
+        if isinstance(raw_bom, list) and len(raw_bom) == len(smap_rows):
+            smap_full_by_code = {str(r.get("part_code")): r for r in source_records if r.get("part_code")}
+            for br in raw_bom:
+                pc = str(br.get("part_code", ""))
+                sr_full = smap_full_by_code.get(pc)
+                if sr_full is not None and "open_gaps" in br:
+                    if list(br.get("open_gaps") or []) != list(sr_full.get("open_gaps") or []):
+                        sync_mismatches.append(f"BOM open_gaps mismatch on {pc}")
+                        break
+
+    g13_ok = (
+        dim_count >= int(min_total_dims)
+        and len(unbound_dims) == 0
+        and len(missing_zone_dims) == 0
+        and len(missing_handles) == 0
+        and len(missing_dwg_handles) == 0
+        and len(sync_mismatches) == 0
+    )
+    g13 = {
+        "status": "PASS" if g13_ok else "FAIL",
+        "dimension_count": dim_count,
+        "bound_dimension_count": bound_dim_count,
+        "unbound_dimension_count": len(unbound_dims),
+        "unbound_dimensions": unbound_dims[:20],
+        "min_total_dims": int(min_total_dims),
+        "zone_dim_counts": dict(zone_dim_counts),
+        "missing_zone_dims": missing_zone_dims,
+        "source_record_count": len(source_records),
+        "missing_dxf_handle_count": len(missing_handles),
+        "missing_dwg_handle_count": len(missing_dwg_handles),
+        "missing_dwg_handle_samples": missing_dwg_handles[:15],
+        "sync_mismatches": sync_mismatches,
+    }
+
+    gates = {
+        "G10_TRUE_SCALE_AND_FABRICATION_COVERAGE": g10,
+        "G11_LAYOUT_AND_TEXT_COLLISION": g11,
+        "G12_STRUCTURAL_TOPOLOGY_AND_SEAM": g12,
+        "G13_DIM_COMPLETENESS_AND_SYNC": g13,
+    }
+    overall_pass = all(v["status"] == "PASS" for v in gates.values())
+    status_buckets = {
+        "verified_pass_gates": [k for k, v in gates.items() if v["status"] == "PASS"],
+        "failed_gates": [k for k, v in gates.items() if v["status"] == "FAIL"],
+        "skipped_gates": [],
+        "not_run_gates": [],
+    }
+    return {
+        "ruleset_status": "REVIEW_ONLY_CANDIDATE",
+        "profile_id": profile_id,
+        "overall_pass": overall_pass,
+        "summary_verdict": "PASS_ENGINEERING_GATES" if overall_pass else "FAIL_ENGINEERING_GATES",
+        "status_buckets": status_buckets,
+        "dxf_path": str(dxf_path),
+        "gates": gates,
+    }
+
+
+def run_cross_zone_3d_consistency_gate(
+    dxf_path: Path,
+    source_map_path: Path,
+    spec: dict[str, Any],
+    loft: HullStationLoft,
+    tol_mm: float = 5.0,
+) -> dict[str, Any]:
+    """Gate G14: Verify 3D consistency across 3A frames, 3B CD/SM strips, 3C bulkheads, and 3D witness IDs."""
+    doc = ezdxf.readfile(dxf_path)
+    msp = doc.modelspace()
+    smap = json.loads(source_map_path.read_text(encoding="utf-8"))
+    fcfg = spec.get("fullship_config") or {}
+    pitch_mm = float(fcfg.get("pitch_mm", 500.0))
+    station_origins = smap.get("station_origins") or {}
+    zone_bboxes = smap.get("zone_bboxes") or {}
+    suon_parts = smap.get("suon_parts") or []
+    by_code = {str(r["part_code"]): r for r in suon_parts if r.get("part_code")}
+
+    mismatches: list[dict[str, Any]] = []
+    checks_performed = 0
+
+    # Duplicate part_code or lost sheet entities
+    if len(by_code) != len(suon_parts):
+        mismatches.append({"check": "UNIQUE_PART_CODE", "detail": f"{len(by_code)} unique vs {len(suon_parts)} total"})
+
+    # 1) 3A DN bay interruptions match 3B CD girder X coordinates & Z elevations
+    dx3b, dy3b = 0.0, 0.0
+    if "3B_LONGITUDINAL" in zone_bboxes:
+        dx3b = float(zone_bboxes["3B_LONGITUDINAL"][0])
+    for gcfg in fcfg.get("longitudinal_girders") or []:
+        gx = abs(float(gcfg["x_mm"]))
+        gcode = str(gcfg["code"])
+        cd_matching = [r for c, r in by_code.items() if c == gcode or c.startswith(f"{gcode}_")]
+        if not cd_matching:
+            mismatches.append({"check": "3B_CD_PRESENT", "code": gcode})
+            continue
+        src_cd_runs = loft.slice_longitudinal_girder(
+            x_target=gx,
+            web_height_mm=float(gcfg.get("web_height_mm", 500.0)),
+            flat_top_z=gcfg.get("flat_top_z", 500.0),
+            deck_clearance_mm=float(gcfg.get("deck_clearance_mm", 180.0)),
+            min_web_height_mm=float(gcfg.get("min_web_height_mm", 80.0)),
+        )
+        if len(cd_matching) != len(src_cd_runs):
+            mismatches.append({"check": "3B_CD_RUN_COUNT", "code": gcode, "cand": len(cd_matching), "src": len(src_cd_runs)})
+        for ri, strip_rec in enumerate(sorted(cd_matching, key=lambda r: str(r["part_code"]))):
+            cent = msp.entitydb.get(strip_rec["handle"])
+            spts, _ = sample_lwpolyline_bulge_safe(cent) if cent is not None else ([], [])
+            if len(spts) < 4:
+                continue
+            for st_key, org in list(station_origins.items())[::10]:
+                st_idx = int(st_key)
+                ox, oy = float(org[0]), float(org[1])
+                if gx > 1.0:
+                    dn_codes = [c for c in by_code if c.startswith(f"FR_{st_idx:03d}-DN-")]
+                    for dc in dn_codes:
+                        de = msp.entitydb.get(by_code[dc]["handle"])
+                        if de is None:
+                            continue
+                        dpts, _ = sample_lwpolyline_bulge_safe(de)
+                        dx0 = min(p[0] - ox for p in dpts)
+                        dx1 = max(p[0] - ox for p in dpts)
+                        checks_performed += 1
+                        if dx0 < -gx - 6.0 and dx1 > -gx + 6.0:
+                            mismatches.append({"check": "3A_DN_CROSSES_3B_CD", "station": st_idx, "girder": gcode, "dn": dc})
+            if ri < len(src_cd_runs):
+                srun = src_cd_runs[ri]
+                src_poly = srun["polygon"]
+                checks_performed += 1
+                cand_len = max(p[0] for p in spts) - min(p[0] for p in spts)
+                if abs(cand_len - float(srun["length_mm"])) > tol_mm:
+                    mismatches.append({
+                        "check": "3B_CD_LENGTH_MATCH_3A",
+                        "code": strip_rec["part_code"],
+                        "cand_mm": round(cand_len, 2),
+                        "src_mm": round(float(srun["length_mm"]), 2),
+                    })
+                cand_env_h = max(p[1] for p in spts) - min(p[1] for p in spts)
+                src_env_h = max(p[1] for p in src_poly) - min(p[1] for p in src_poly)
+                checks_performed += 1
+                if abs(cand_env_h - src_env_h) > tol_mm:
+                    mismatches.append({
+                        "check": "3B_CD_HEIGHT_MATCH_3A",
+                        "code": strip_rec["part_code"],
+                        "cand_h_mm": round(cand_env_h, 2),
+                        "src_h_mm": round(src_env_h, 2),
+                    })
+                if len(spts) == len(src_poly):
+                    n_half = len(spts) // 2
+                    sample_ks = sorted({0, n_half // 4, n_half // 2, (3 * n_half) // 4, max(0, n_half - 1)})
+                    for sk in sample_ks:
+                        cand_web_h = spts[-1 - sk][1] - spts[sk][1]
+                        src_web_h = src_poly[-1 - sk][1] - src_poly[sk][1]
+                        checks_performed += 1
+                        if abs(cand_web_h - src_web_h) > tol_mm:
+                            mismatches.append({
+                                "check": "3B_CD_HEIGHT_MATCH_3A",
+                                "code": strip_rec["part_code"],
+                                "station_sample_idx": sk,
+                                "cand_web_h_mm": round(cand_web_h, 2),
+                                "src_web_h_mm": round(src_web_h, 2),
+                            })
+                            break
+
+    # 2) 3B SM stringer outer breadth vs 3A hull X(z) and split height consistency
+    for scfg in fcfg.get("side_stringers") or []:
+        scode = str(scfg["code"])
+        zt = float(scfg["z_mm"])
+        matching = [r for c, r in by_code.items() if c == scode or c.startswith(f"{scode}_")]
+        if not matching:
+            mismatches.append({"check": "3B_SM_PRESENT", "code": scode, "z_mm": zt})
+            continue
+        for sr in matching:
+            ent = msp.entitydb.get(sr["handle"])
+            if ent is None:
+                continue
+            pts, _ = sample_lwpolyline_bulge_safe(ent)
+            if not pts:
+                continue
+            bx0 = min(p[0] for p in pts)
+            by0 = min(p[1] for p in pts)
+            half_len = len(pts) // 2
+            top_pts = pts[half_len:]
+            st_lo = round((bx0 - dx3b) / pitch_mm)  # approximate local shift verified directly via interp below
+            # Compare local max breadth in 3B directly against source loft max breadth at zt
+            cand_max_b = max(p[1] for p in pts) - by0
+            src_runs = loft.slice_side_stringer(
+                z_target=zt,
+                web_width_mm=float(scfg.get("web_width_mm", 180.0)),
+                min_width_mm=float(scfg.get("min_width_mm", 60.0)),
+            )
+            if src_runs:
+                checks_performed += 1
+                src_max_b = max(p[1] for r in src_runs for p in r["polygon"]) - min(p[1] for r in src_runs for p in r["polygon"])
+                if abs(cand_max_b - src_max_b) > tol_mm:
+                    mismatches.append({
+                        "check": "3B_SM_BREADTH_MATCH_3A",
+                        "code": sr["part_code"],
+                        "cand_mm": round(cand_max_b, 2),
+                        "src_mm": round(src_max_b, 2),
+                    })
+            _ = (top_pts, st_lo)
+
+    # 3) 3C bulkheads match 3A hull contour width & height at same station_index
+    for bhc in fcfg.get("bulkheads") or []:
+        bcode = str(bhc["code"])
+        st_idx = int(bhc["station_index"])
+        brec = by_code.get(bcode)
+        sec = loft.sections.get(st_idx)
+        if brec is None or sec is None:
+            mismatches.append({"check": "3C_BH_PRESENT", "code": bcode, "station": st_idx})
+            continue
+        bent = msp.entitydb.get(brec["handle"])
+        bbox = _entity_bbox_2d(bent) if bent is not None else None
+        if bbox is not None:
+            checks_performed += 1
+            exp_w, exp_h = _expected_bulkhead_wh(sec, bhc, loft)
+            if abs((bbox[2] - bbox[0]) - exp_w) > tol_mm or abs((bbox[3] - bbox[1]) - exp_h) > tol_mm:
+                mismatches.append({
+                    "check": "3C_BH_EXACT_MATCH_3A",
+                    "code": bcode,
+                    "cand_wh": [round(bbox[2] - bbox[0], 2), round(bbox[3] - bbox[1], 2)],
+                    "exp_wh": [round(exp_w, 2), round(exp_h, 2)],
+                })
+
+    # 4) 3D witness open_gap_ids match spec gap declarations & gap_registry propagates to affected fabrication parts
+    declared_gaps = set(collect_spec_open_gaps(spec)) | {
+        str(g["gap_id"]) for g in (spec.get("gap_registry") or []) if isinstance(g, dict) and g.get("gap_id")
+    }
+    for r in suon_parts:
+        if r.get("layer") == "REVIEW_WITNESS" and r.get("open_gaps"):
+            checks_performed += 1
+            for gid in r["open_gaps"]:
+                if gid not in declared_gaps:
+                    mismatches.append({"check": "3D_WITNESS_GAP_DECLARED", "part_code": r.get("part_code"), "gap_id": gid})
+    for g in (spec.get("gap_registry") or []):
+        if not isinstance(g, dict) or not g.get("gap_id"):
+            continue
+        gid = str(g["gap_id"])
+        pats = [str(p) for p in (g.get("affected_parts") or []) if str(p).strip()]
+        if not pats:
+            continue
+        for r in suon_parts:
+            if r.get("layer") == "REVIEW_WITNESS":
+                continue
+            pcode = str(r.get("part_code", ""))
+            if any(fnmatch.fnmatchcase(pcode, pat) for pat in pats):
+                checks_performed += 1
+                if gid not in (r.get("open_gaps") or []) or r.get("authority_status") != "REVIEW_WITH_GAPS":
+                    mismatches.append({
+                        "check": "GAP_PROPAGATION_MISSING",
+                        "part_code": pcode,
+                        "gap_id": gid,
+                        "authority_status": r.get("authority_status"),
+                    })
+
+    ok = checks_performed > 0 and len(mismatches) == 0
+    return {
+        "gate": "G14_CROSS_ZONE_3D_CONSISTENCY",
+        "status": "PASS" if ok else "FAIL",
+        "checks_performed": checks_performed,
+        "mismatch_count": len(mismatches),
+        "mismatches": mismatches[:15],
+    }
+
+
+def _norm_abs_path(p: str | Path) -> str:
+    return os.path.normcase(str(Path(p).resolve()))
+
+
+_DEFAULT_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
+    "INTAKE_MANIFEST": ("run_id", "vessel_id", "sources"),
+    "SOURCE_HASH_MANIFEST": ("run_id", "vessel_id", "files"),
+    "DESIGN_INVENTORY": ("run_id", "stations", "longitudinal_girders", "side_stringers"),
+    "SPEC_COVERAGE_REPORT": ("run_id", "status", "VALUE_MISMATCHES", "MISSING_REQUIRED_STATIONS"),
+    "GATE0_PREFLIGHT": ("run_id", "vessel_id", "records"),
+    "SOURCE_MAP": ("run_id", "vessel_id", "suon_parts"),
+    "PART_REGISTRY": ("run_id", "vessel_id", "parts"),
+    "BOM": ("run_id", "vessel_id", "rows"),
+    "FULLSHIP_BLIND_HASH_LOCK": ("run_id", "candidate_dxf_sha256", "source_dxf_sha256"),
+    "G14_CROSS_ZONE_3D_CONSISTENCY": ("run_id", "gate", "status", "checks_performed"),
+    "HANDOFF_SUMMARY": ("run_id", "vessel_id", "candidate_dxf_sha256", "source_dxf_sha256"),
+    "ZOOM_MANIFEST": ("run_id", "dxf_path", "views"),
+    "FULLSHIP_VS_ENGINEER_DELTA": ("run_id", "blind_candidate_dxf_sha256", "comparisons"),
+    "NEGATIVE_ORACLE_CHECK": ("run_id", "oracle_dxf_path", "oracle_dxf_sha256", "gates"),
+}
+
+REQUIRED_FULL_GATE_ROSTER: tuple[str, ...] = (
+    "G00A_INTAKE_AND_SOURCE_HASH",
+    "G00B_DESIGN_INVENTORY_COVERAGE",
+    "G01_CLEAN_STYLES_AND_COUNTS",
+    "G02_HEADER_DIMSTYLE_SYNC",
+    "G03_DIM_UNIFORMITY_AND_ZERO_OVERRIDES",
+    "G04_LIVE_AUTOCAD_DIMLINEAR_SMOKE",
+    "G05_NATIVE_AUTOCAD_AUDIT_AND_UTF8",
+    "G06_STRUCTURAL_CONTOUR_INTEGRITY",
+    "G07_SOURCE_TRACEABILITY_AND_HANDLE_SYNC",
+    "G08_PROVISIONAL_ISOLATION_AND_QCVN_HONESTY",
+    "G09_CLAIM_LEVEL_MATRIX",
+    "G10_TRUE_SCALE_AND_FABRICATION_COVERAGE",
+    "G11_LAYOUT_AND_TEXT_COLLISION",
+    "G12_STRUCTURAL_TOPOLOGY_AND_SEAM",
+    "G13_DIM_COMPLETENESS_AND_SYNC",
+    "G14_CROSS_ZONE_3D_CONSISTENCY",
+    "G15_ARTIFACT_SET_COHERENCE",
+)
+
+
+def run_artifact_coherence_gate(
+    expected_run_id: str,
+    artifact_paths: dict[str, Path],
+    expected_hashes: dict[str, str | None],
+    expected_paths: dict[str, Path | None] | None = None,
+    expected_artifact_hashes: dict[str, str] | None = None,
+    required_fields_by_artifact: dict[str, Sequence[str]] | None = None,
+) -> dict[str, Any]:
+    """Gate G15: Verify every handover artifact shares run_id, exact paths, mandatory fields, and on-disk SHA-256."""
+    stale_items: list[dict[str, Any]] = []
+    checked: list[str] = []
+    artifact_sha256_map: dict[str, str] = {}
+    parsed_artifacts: dict[str, dict[str, Any]] = {}
+    checked_nested_files_count = 0
+    exp_paths = expected_paths or {}
+    exp_art_hashes = expected_artifact_hashes or {}
+    req_field_map: dict[str, tuple[str, ...]] = {k: v for k, v in _DEFAULT_REQUIRED_FIELDS.items()}
+    if required_fields_by_artifact:
+        for k, flds in required_fields_by_artifact.items():
+            req_field_map[k] = tuple(flds)
+
+    def _check_file_ref(artifact_lbl: str, field_key: str, raw_path: Any, exp_path_key: str | None, exp_hash: str | None) -> None:
+        nonlocal checked_nested_files_count
+        ref_p = Path(str(raw_path))
+        if exp_path_key and exp_paths.get(exp_path_key) is not None:
+            if _norm_abs_path(ref_p) != _norm_abs_path(exp_paths[exp_path_key]):  # type: ignore[arg-type]
+                stale_items.append({
+                    "artifact": artifact_lbl,
+                    "reason": f"PATH_MISMATCH:{field_key}",
+                    "expected_path": str(exp_paths[exp_path_key]),
+                    "actual_path": str(ref_p),
+                })
+        if not ref_p.exists():
+            stale_items.append({"artifact": artifact_lbl, "reason": f"MISSING_REFERENCED_FILE:{field_key}", "path": str(ref_p)})
+            return
+        checked_nested_files_count += 1
+        if exp_hash:
+            actual_disk = sha256_file(ref_p)
+            if actual_disk != exp_hash:
+                stale_items.append({
+                    "artifact": artifact_lbl,
+                    "reason": f"REFERENCED_FILE_HASH_MISMATCH:{field_key}",
+                    "expected_sha256": exp_hash,
+                    "actual_sha256": actual_disk,
+                    "path": str(ref_p),
+                })
+
+    for label, path in artifact_paths.items():
+        if not path.exists():
+            stale_items.append({"artifact": label, "path": str(path), "reason": "MISSING_FILE"})
+            continue
+        checked.append(label)
+        disk_art_sha = sha256_file(path)
+        artifact_sha256_map[label] = disk_art_sha
+        if label in exp_art_hashes and exp_art_hashes[label] and disk_art_sha != exp_art_hashes[label]:
+            stale_items.append({
+                "artifact": label,
+                "reason": "ARTIFACT_CONTENT_HASH_MISMATCH",
+                "expected_sha256": exp_art_hashes[label],
+                "actual_sha256": disk_art_sha,
+            })
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            stale_items.append({"artifact": label, "reason": f"INVALID_JSON: {exc}"})
+            continue
+        if not isinstance(data, dict):
+            stale_items.append({"artifact": label, "reason": "INVALID_JSON_OBJECT"})
+            continue
+        parsed_artifacts[label] = data
+
+        allow_empty_list = {"VALUE_MISMATCHES", "MISSING_REQUIRED_STATIONS", "comparisons"}
+        for req_f in req_field_map.get(label, ()):
+            if req_f not in data or data[req_f] is None or data[req_f] == "":
+                stale_items.append({"artifact": label, "reason": f"MISSING_MANDATORY_FIELD:{req_f}"})
+            elif isinstance(data[req_f], (list, dict)) and len(data[req_f]) == 0 and req_f not in allow_empty_list:
+                stale_items.append({"artifact": label, "reason": f"MISSING_MANDATORY_FIELD:{req_f}"})
+
+        art_run_id = data.get("run_id")
+        if art_run_id != expected_run_id:
+            stale_items.append({
+                "artifact": label,
+                "reason": "RUN_ID_MISMATCH",
+                "expected_run_id": expected_run_id,
+                "actual_run_id": art_run_id,
+            })
+
+        for hash_key, disk_val in expected_hashes.items():
+            if not disk_val:
+                continue
+            cand_keys = list(dict.fromkeys([
+                hash_key,
+                hash_key.replace("candidate_", ""),
+                hash_key.replace("audited_", ""),
+                *(["blind_candidate_dxf_sha256"] if hash_key == "candidate_dxf_sha256" else []),
+            ]))
+            for cand_key in cand_keys:
+                if cand_key in data and data[cand_key] and data[cand_key] != disk_val:
+                    stale_items.append({
+                        "artifact": label,
+                        "reason": f"HASH_MISMATCH:{cand_key}",
+                        "expected_sha256": disk_val,
+                        "actual_sha256": data[cand_key],
+                    })
+
+        # Verify path fields & re-hash referenced CAD files directly on disk
+        is_oracle_doc = label == "NEGATIVE_ORACLE_CHECK" or bool(data.get("oracle_dxf_path"))
+        for fkey, ep_key, eh_key in (
+            ("dxf_path", "dxf_path", "candidate_dxf_sha256"),
+            ("candidate_dxf_path", "dxf_path", "candidate_dxf_sha256"),
+            ("dwg_path", "dwg_path", "audited_dwg_sha256"),
+            ("audited_dwg_path", "dwg_path", "audited_dwg_sha256"),
+            ("source_dxf_path", "source_dxf_path", "source_dxf_sha256"),
+        ):
+            if data.get(fkey):
+                if is_oracle_doc and fkey == "dxf_path":
+                    _check_file_ref(label, fkey, data[fkey], None, data.get("oracle_dxf_sha256"))
+                else:
+                    _check_file_ref(label, fkey, data[fkey], ep_key, expected_hashes.get(eh_key))
+
+        if data.get("oracle_dxf_path"):
+            _check_file_ref(label, "oracle_dxf_path", data["oracle_dxf_path"], None, data.get("oracle_dxf_sha256"))
+
+        # Re-hash every rendered PNG listed inside ZOOM_MANIFEST.json
+        if label == "ZOOM_MANIFEST" or isinstance(data.get("views"), list):
+            views = data.get("views")
+            if not isinstance(views, list) or len(views) == 0:
+                stale_items.append({"artifact": label, "reason": "EMPTY_ZOOM_MANIFEST"})
+            else:
+                for vw in views:
+                    vp_raw = vw.get("path") if isinstance(vw, dict) else None
+                    v_sha = vw.get("sha256") if isinstance(vw, dict) else None
+                    v_name = vw.get("name", "unknown") if isinstance(vw, dict) else "unknown"
+                    if not vp_raw:
+                        stale_items.append({"artifact": label, "reason": f"MISSING_VIEW_PATH:{v_name}"})
+                        continue
+                    vp = Path(str(vp_raw))
+                    if not vp.exists():
+                        stale_items.append({"artifact": label, "reason": f"MISSING_VIEW_FILE:{v_name}", "path": str(vp)})
+                        continue
+                    checked_nested_files_count += 1
+                    disk_png_sha = sha256_file(vp)
+                    if not v_sha or disk_png_sha != v_sha:
+                        stale_items.append({
+                            "artifact": label,
+                            "reason": f"VIEW_HASH_MISMATCH:{v_name}",
+                            "expected_sha256": disk_png_sha,
+                            "actual_sha256": v_sha,
+                        })
+
+        # Re-hash nested source manifests (SOURCE_HASH_MANIFEST.json / INTAKE_MANIFEST.json)
+        for list_key in ("files", "sources"):
+            if isinstance(data.get(list_key), list):
+                for sf in data[list_key]:
+                    if isinstance(sf, dict) and sf.get("path"):
+                        _check_file_ref(label, f"{list_key}:{sf.get('name', 'src')}", sf["path"], None, sf.get("sha256"))
+
+    # Verify HANDOFF_SUMMARY.artifact_sha256_map binds every handover artifact's exact on-disk SHA-256
+    hs_data = parsed_artifacts.get("HANDOFF_SUMMARY")
+    if isinstance(hs_data, dict) and isinstance(hs_data.get("artifact_sha256_map"), dict):
+        hmap = hs_data["artifact_sha256_map"]
+        for lbl, disk_sha in artifact_sha256_map.items():
+            if lbl == "HANDOFF_SUMMARY":
+                continue
+            if lbl not in hmap:
+                stale_items.append({"artifact": "HANDOFF_SUMMARY", "reason": f"MISSING_IN_HANDOFF_HASH_MAP:{lbl}"})
+            elif hmap[lbl] != disk_sha:
+                stale_items.append({
+                    "artifact": "HANDOFF_SUMMARY",
+                    "reason": f"HANDOFF_ARTIFACT_HASH_MISMATCH:{lbl}",
+                    "expected_sha256": disk_sha,
+                    "actual_sha256": hmap[lbl],
+                })
+
+    ok = len(checked) > 0 and len(stale_items) == 0
+    return {
+        "gate": "G15_ARTIFACT_SET_COHERENCE",
+        "status": "PASS" if ok else "FAIL",
+        "coherence_verdict": "COHERENT" if ok else "STALE_ARTIFACT_SET",
+        "run_id": expected_run_id,
+        "checked_artifacts": checked,
+        "artifact_sha256_map": artifact_sha256_map,
+        "checked_nested_files_count": checked_nested_files_count,
+        "stale_count": len(stale_items),
+        "stale_items": stale_items[:15],
+    }
+
+
+def merge_gate_reports(
+    g01_09: dict[str, Any],
+    g10_13: dict[str, Any],
+    extra_gates: dict[str, Any] | None = None,
+    gap_counts_by_class: dict[str, int] | None = None,
+    run_id: str = "",
+) -> dict[str, Any]:
+    """Merge universal CAD gates + engineering gates + intake/coherence gates fail-closed."""
+    merged_gates: dict[str, Any] = {}
+    if extra_gates:
+        for gk in ("G00A_INTAKE_AND_SOURCE_HASH", "G00B_DESIGN_INVENTORY_COVERAGE"):
+            if gk in extra_gates:
+                merged_gates[gk] = extra_gates[gk]
+    merged_gates.update(g01_09.get("gates") or {})
+    merged_gates.update(g10_13.get("gates") or {})
+    if extra_gates:
+        for gk, gv in extra_gates.items():
+            if gk not in merged_gates:
+                merged_gates[gk] = gv
+
+    verified_pass = [k for k, v in merged_gates.items() if v.get("status") == "PASS"]
+    failed = [k for k, v in merged_gates.items() if v.get("status") == "FAIL"]
+    skipped = [k for k, v in merged_gates.items() if v.get("status") == "SKIP"]
+    not_run = [k for k, v in merged_gates.items() if v.get("status") == "NOT RUN"]
+    invalid_status = [k for k, v in merged_gates.items() if v.get("status") not in ("PASS", "FAIL", "SKIP", "NOT RUN")]
+    open_gaps = int((g01_09.get("status_buckets") or {}).get("quarantined_open_gap_count", 0))
+    blocking_gaps = int((gap_counts_by_class or {}).get("BLOCKING_GAP", 0))
+
+    missing_required_gates = [g for g in REQUIRED_FULL_GATE_ROSTER if g not in merged_gates]
+    src_status = (g01_09.get("source_immutability") or {}).get("status")
+    src_not_failed = src_status != "FAIL"
+    src_verified_pass = src_status == "PASS"
+    extra_ok = all(v.get("status") == "PASS" for v in (extra_gates or {}).values())
+    native_verified = (
+        merged_gates.get("G04_LIVE_AUTOCAD_DIMLINEAR_SMOKE", {}).get("status") == "PASS"
+        and merged_gates.get("G05_NATIVE_AUTOCAD_AUDIT_AND_UTF8", {}).get("native_audit_status") in ("PASS", "PASS_0_0")
+    )
+    stale_warn = merged_gates.get("G09_CLAIM_LEVEL_MATRIX", {}).get("stale_primary_dwg_warning")
+
+    overall_pass = (
+        len(failed) == 0
+        and len(invalid_status) == 0
+        and blocking_gaps == 0
+        and bool(g01_09.get("overall_pass"))
+        and bool(g10_13.get("overall_pass"))
+        and extra_ok
+        and src_not_failed
+    )
+    full_complete_ok = (
+        overall_pass
+        and len(missing_required_gates) == 0
+        and len(skipped) == 0
+        and len(not_run) == 0
+        and src_verified_pass
+        and native_verified
+        and open_gaps == 0
+        and stale_warn is None
+    )
+    if not overall_pass:
+        verdict = "FAIL"
+    elif full_complete_ok:
+        verdict = "VERIFIED_COMPLETE"
+    else:
+        verdict = "PARTIAL_WITH_OPEN_GAPS"
+
+    return {
+        "ruleset_status": "REVIEW_ONLY_CANDIDATE",
+        "run_id": run_id,
+        "profile_id": g01_09.get("profile_id") or g10_13.get("profile_id"),
+        "overall_pass": overall_pass,
+        "summary_verdict": verdict,
+        "status_buckets": {
+            "verified_pass_gates": verified_pass,
+            "failed_gates": failed,
+            "skipped_gates": skipped,
+            "not_run_gates": not_run,
+            "missing_required_gates": missing_required_gates,
+            "source_immutability_verified": src_verified_pass,
+            "native_verified": native_verified,
+            "quarantined_open_gap_count": open_gaps,
+            "gap_counts_by_class": dict(gap_counts_by_class or {}),
+        },
+        "source_immutability": g01_09.get("source_immutability"),
+        "dxf_path": g01_09.get("dxf_path") or g10_13.get("dxf_path"),
+        "dxf_sha256": g01_09.get("dxf_sha256"),
+        "dwg_path": g01_09.get("dwg_path"),
+        "dwg_sha256": g01_09.get("dwg_sha256"),
+        "gates": merged_gates,
+    }

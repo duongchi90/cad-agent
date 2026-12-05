@@ -14,7 +14,10 @@ from typing import Any
 from .cad_production_gates import load_profile
 
 SCHEMA_VERSION_V1 = "1.0.0"
+SCHEMA_VERSION_V2 = "2.0.0"
+SUPPORTED_SCHEMA_VERSIONS = (SCHEMA_VERSION_V1, SCHEMA_VERSION_V2)
 SCHEMA_PATH = Path(__file__).resolve().parent / "schemas" / "vessel_spec.v1.schema.json"
+SCHEMA_PATH_V2 = Path(__file__).resolve().parent / "schemas" / "vessel_spec.v2.schema.json"
 
 VALID_SOURCES = (
     "ENGINEER_DRAWING",
@@ -24,6 +27,17 @@ VALID_SOURCES = (
     "AI_INFERRED",
 )
 VALID_CONFIDENCES = ("VERIFIED", "ANSWER_GUIDED", "UNVERIFIED")
+VALID_EXECUTION_MODES = ("BLIND_BENCHMARK", "PRODUCTION_WITH_REF")
+VALID_GAP_CLASSES = ("BLOCKING_GAP", "QUARANTINABLE_GAP", "DOCUMENTATION_GAP")
+GAP_REGISTRY_REQUIRED_FIELDS = (
+    "gap_id",
+    "gap_class",
+    "blocking_effect",
+    "affected_parts",
+    "allowed_release_level",
+    "required_source",
+    "resolution_owner",
+)
 PROVENANCE_FIELDS = (
     "SOURCE",
     "CONFIDENCE",
@@ -79,6 +93,47 @@ def collect_spec_open_gaps(spec: dict[str, Any]) -> list[str]:
     return sorted(gaps)
 
 
+def classify_spec_gaps(spec: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Group declared gaps into BLOCKING_GAP, QUARANTINABLE_GAP, and DOCUMENTATION_GAP."""
+    buckets: dict[str, list[dict[str, Any]]] = {cls: [] for cls in VALID_GAP_CLASSES}
+    reg_by_id: dict[str, dict[str, Any]] = {}
+    for g in spec.get("gap_registry") or []:
+        if isinstance(g, dict) and g.get("gap_id"):
+            gclass = str(g.get("gap_class", "QUARANTINABLE_GAP")).strip().upper()
+            if gclass not in VALID_GAP_CLASSES:
+                raise ValueError(f"Invalid gap_class {gclass!r} for gap_id={g.get('gap_id')!r}")
+            entry = dict(g)
+            entry["gap_class"] = gclass
+            reg_by_id[str(g["gap_id"]).strip()] = entry
+            buckets[gclass].append(entry)
+
+    for section in ("source_binding", "qcvn_matrix", "station_edge_cases"):
+        entries = spec.get(section) or []
+        if not isinstance(entries, list):
+            continue
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            gid = str(item.get("open_gap_id") or "").strip()
+            if not gid or gid in reg_by_id:
+                continue
+            gclass = str(item.get("gap_class") or "QUARANTINABLE_GAP").strip().upper()
+            if gclass not in VALID_GAP_CLASSES:
+                raise ValueError(f"Invalid gap_class {gclass!r} on {section} item gap_id={gid!r}")
+            entry = {
+                "gap_id": gid,
+                "gap_class": gclass,
+                "blocking_effect": "BLOCKS_COMPLETE" if gclass == "BLOCKING_GAP" else "ISOLATED_ON_WITNESS",
+                "affected_parts": [str(item.get("datum_role") or item.get("clause") or section)],
+                "allowed_release_level": "NONE" if gclass == "BLOCKING_GAP" else "LEVEL_B_REVIEW",
+                "required_source": str(item.get("source_file") or "ENGINEER_APPROVAL"),
+                "resolution_owner": "NAVAL_ARCHITECT",
+            }
+            reg_by_id[gid] = entry
+            buckets[gclass].append(entry)
+    return buckets
+
+
 def load_and_validate_vessel_spec(path_or_dict: Path | str | dict[str, Any]) -> dict[str, Any]:
     """Load and strictly validate a VESSEL_SPEC v1 payload, returning a normalized copy with `_meta.spec_sha256`."""
     if isinstance(path_or_dict, (str, Path)):
@@ -96,8 +151,23 @@ def load_and_validate_vessel_spec(path_or_dict: Path | str | dict[str, Any]) -> 
     if missing_keys:
         raise ValueError(f"VESSEL_SPEC missing required keys: {missing_keys}")
 
-    if data.get("schema_version") != SCHEMA_VERSION_V1:
-        raise ValueError(f"Unsupported VESSEL_SPEC schema_version {data.get('schema_version')!r}; expected {SCHEMA_VERSION_V1!r}")
+    if data.get("schema_version") not in SUPPORTED_SCHEMA_VERSIONS:
+        raise ValueError(
+            f"Unsupported VESSEL_SPEC schema_version {data.get('schema_version')!r}; expected one of {SUPPORTED_SCHEMA_VERSIONS!r}"
+        )
+
+    if data.get("schema_version") == SCHEMA_VERSION_V2:
+        fcfg = data.get("fullship_config")
+        if not isinstance(fcfg, dict):
+            raise ValueError("VESSEL_SPEC v2 requires fullship_config object")
+        req_fcfg = ("pitch_mm", "cl_x", "regimes", "longitudinal_girders", "side_stringers", "bulkheads")
+        miss_fcfg = [k for k in req_fcfg if k not in fcfg]
+        if miss_fcfg:
+            raise ValueError(f"VESSEL_SPEC v2 fullship_config missing required keys: {miss_fcfg}")
+        if float(fcfg["pitch_mm"]) <= 0.0:
+            raise ValueError("VESSEL_SPEC v2 fullship_config.pitch_mm must be > 0")
+        if not isinstance(fcfg["regimes"], list) or len(fcfg["regimes"]) == 0:
+            raise ValueError("VESSEL_SPEC v2 fullship_config.regimes must be a non-empty list")
 
     if not str(data.get("vessel_id", "")).strip():
         raise ValueError("VESSEL_SPEC vessel_id must be non-empty")
@@ -168,12 +238,45 @@ def load_and_validate_vessel_spec(path_or_dict: Path | str | dict[str, Any]) -> 
             f"VESSEL_SPEC handover_status={handover!r} is forbidden when open_gap_id entries exist: {open_gaps}"
         )
 
+    exec_cfg = data.get("execution_mode_config")
+    exec_mode = "BLIND_BENCHMARK"
+    if exec_cfg is not None:
+        if not isinstance(exec_cfg, dict):
+            raise ValueError("VESSEL_SPEC execution_mode_config must be an object")
+        exec_mode = str(exec_cfg.get("execution_mode", "")).strip().upper()
+        if exec_mode not in VALID_EXECUTION_MODES:
+            raise ValueError(f"Invalid execution_mode {exec_mode!r}; expected one of {VALID_EXECUTION_MODES!r}")
+        if exec_mode == "BLIND_BENCHMARK":
+            if exec_cfg.get("style_reference_policy") != "PRESENTATION_ONLY":
+                raise ValueError("BLIND_BENCHMARK requires style_reference_policy == 'PRESENTATION_ONLY'")
+            if exec_cfg.get("answer_layer_policy") != "LOCKED_UNTIL_HASH":
+                raise ValueError("BLIND_BENCHMARK requires answer_layer_policy == 'LOCKED_UNTIL_HASH'")
+            if exec_cfg.get("cross_vessel_geometry_policy") != "FORBIDDEN":
+                raise ValueError("BLIND_BENCHMARK requires cross_vessel_geometry_policy == 'FORBIDDEN'")
+
+    gap_reg = data.get("gap_registry")
+    if gap_reg is not None:
+        if not isinstance(gap_reg, list):
+            raise ValueError("VESSEL_SPEC gap_registry must be a list")
+        for idx, gr in enumerate(gap_reg):
+            if not isinstance(gr, dict):
+                raise ValueError(f"gap_registry[{idx}] must be an object")
+            miss_g = [k for k in GAP_REGISTRY_REQUIRED_FIELDS if k not in gr]
+            if miss_g:
+                raise ValueError(f"gap_registry[{idx}] missing required fields: {miss_g}")
+            gcls = str(gr["gap_class"]).strip().upper()
+            if gcls not in VALID_GAP_CLASSES:
+                raise ValueError(f"gap_registry[{idx}] invalid gap_class={gcls!r}")
+
+    gap_buckets = classify_spec_gaps(data)
     spec_sha = compute_spec_sha256(data)
     out = copy.deepcopy(data)
     out["_meta"] = {
-        "schema_version": SCHEMA_VERSION_V1,
+        "schema_version": str(data.get("schema_version")),
         "spec_sha256": spec_sha,
+        "execution_mode": exec_mode,
         "open_gap_ids": open_gaps,
         "open_gap_count": len(open_gaps),
+        "gap_counts_by_class": {k: len(v) for k, v in gap_buckets.items()},
     }
     return out
