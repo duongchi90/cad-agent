@@ -1,0 +1,95 @@
+{
+  "profile_id": "DH2604_02_PILOT",
+  "description": "DH2604-02 blind pilot engineer presentation profile (1-50, DH2604_REVIEW Arial, strict 0-override & handle sync).",
+  "closed_fabrication_contour_layers": [
+    "SUON"
+  ],
+  "open_structural_profile_layers": [
+    "CURVES"
+  ],
+  "centerline_or_datum_layers": [
+    "CHUAN"
+  ],
+  "reference_graphic_layers": [
+    "DOTHI",
+    "0"
+  ],
+  "source_witness_layers": [
+    "REVIEW_WITNESS"
+  ],
+  "forbidden_dimstyle_prefixes": [
+    "EZ"
+  ],
+  "forbidden_text_style_prefixes": [
+    "OpenSans",
+    "Liberation"
+  ],
+  "allowed_dimstyles": [
+    "Standard",
+    "1-50"
+  ],
+  "expected_used_dimstyles": [
+    "1-50"
+  ],
+  "header_expectations": {
+    "$CLAYER": "Dim",
+    "$CECOLOR": 256,
+    "$DIMSTYLE": "1-50",
+    "$DIMLFAC": 1.0,
+    "$DIMSCALE": 50.0,
+    "$DIMTXT": 1.8,
+    "$DIMASZ": 1.8,
+    "$DIMCLRD": 8,
+    "$DIMCLRE": 8,
+    "$DIMCLRT": 2,
+    "$DIMDEC": 0,
+    "$DIMTXSTY": "DH2604_REVIEW",
+    "$DIMBLK": "",
+    "$DIMBLK1": "",
+    "$DIMBLK2": ""
+  },
+  "dim_override_policy": {
+    "allow_text_override_regexes": [
+      "^\\(<>\\)$"
+    ],
+    "allowed_dstyle_gcodes": [],
+    "forbidden_dstyle_gcodes": [
+      40,
+      41,
+      42,
+      44,
+      140,
+      144,
+      147,
+      176,
+      177,
+      178,
+      271,
+      340,
+      342,
+      343,
+      344
+    ]
+  },
+  "identity_policy": {
+    "use_geometry_fingerprint": true,
+    "require_exact_dwg_handle": true
+  },
+  "thk_colors": {
+    "s6": 3,
+    "s8": 4,
+    "s10": 2,
+    "s12": 6,
+    "s14": 1,
+    "s20": 1,
+    "CONFLICT": 30
+  },
+  "live_dimlinear_expectations": {
+    "dimstyle": "1-50",
+    "layer": "Dim",
+    "mtext_height": 90.0,
+    "mtext_color": 2,
+    "mtext_style": "DH2604_REVIEW",
+    "arrow_color": 8
+  }
+}

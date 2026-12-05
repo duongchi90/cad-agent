@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "vessel_spec.v1.schema.json",
+  "title": "Marine CAD VESSEL_SPEC v1",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_version",
+    "vessel_id",
+    "spec_version",
+    "handover_status",
+    "governance",
+    "station_regimes",
+    "material_face_rules",
+    "thickness_and_profiles",
+    "cutouts_and_strips",
+    "plate_extraction",
+    "presentation_profile",
+    "source_binding",
+    "qcvn_matrix",
+    "provenance_policy",
+    "open_gap_policy",
+    "station_edge_cases"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0.0" },
+    "vessel_id": { "type": "string", "minLength": 1 },
+    "spec_version": { "type": "string", "minLength": 1 },
+    "handover_status": { "enum": ["PARTIAL", "VERIFIED_COMPLETE"] },
+    "governance": {
+      "type": "object",
+      "required": ["MARINE", "CNC", "HOLDOUT", "OUTPUT"],
+      "properties": {
+        "MARINE": { "type": "string", "minLength": 1 },
+        "CNC": { "type": "string", "minLength": 1 },
+        "HOLDOUT": { "type": "string", "minLength": 1 },
+        "OUTPUT": { "type": "string", "minLength": 1 }
+      }
+    },
+    "station_regimes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["regime_id", "floor_type"],
+        "properties": {
+          "regime_id": { "type": "string", "minLength": 1 },
+          "floor_type": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "material_face_rules": {
+      "type": "object",
+      "required": ["deck_plate_thickness_dir", "dim_on_actual_geometry"],
+      "properties": {
+        "deck_plate_thickness_dir": { "type": "string", "minLength": 1 },
+        "dim_on_actual_geometry": { "type": "boolean" }
+      }
+    },
+    "thickness_and_profiles": {
+      "type": "object",
+      "required": ["thk_colors", "t_profiles"],
+      "properties": {
+        "thk_colors": { "type": "object" },
+        "t_profiles": { "type": "array" }
+      }
+    },
+    "cutouts_and_strips": {
+      "type": "object",
+      "required": ["notch_radii_mm", "shared_station_axis"],
+      "properties": {
+        "notch_radii_mm": { "type": "array", "items": { "type": "number", "exclusiveMinimum": 0 } },
+        "shared_station_axis": { "type": "boolean" }
+      }
+    },
+    "plate_extraction": {
+      "type": "object",
+      "required": ["arrow_outside_contour"],
+      "properties": {
+        "arrow_outside_contour": { "type": "boolean" }
+      }
+    },
+    "presentation_profile": {
+      "type": "object",
+      "required": ["profile_id"],
+      "properties": {
+        "profile_id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "source_binding": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "SOURCE",
+          "CONFIDENCE",
+          "source_file",
+          "source_handle",
+          "geometry_fingerprint",
+          "material_face",
+          "datum_role",
+          "qcvn_clause",
+          "review_status",
+          "open_gap_id"
+        ],
+        "properties": {
+          "SOURCE": { "enum": ["ENGINEER_DRAWING", "WORK_DOC", "HUMAN_TAUGHT", "REFERENCE_BOOK", "AI_INFERRED"] },
+          "CONFIDENCE": { "enum": ["VERIFIED", "ANSWER_GUIDED", "UNVERIFIED"] },
+          "source_file": { "type": "string" },
+          "source_handle": { "type": "string" },
+          "geometry_fingerprint": { "type": "string" },
+          "material_face": { "type": "string" },
+          "datum_role": { "type": "string" },
+          "qcvn_clause": { "type": "string" },
+          "review_status": { "type": "string" },
+          "open_gap_id": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "qcvn_matrix": { "type": "array" },
+    "provenance_policy": {
+      "type": "object",
+      "required": ["require_source_confidence_tags"],
+      "properties": {
+        "require_source_confidence_tags": { "const": true }
+      }
+    },
+    "open_gap_policy": {
+      "type": "object",
+      "required": ["forbid_zero_qty_masking_on_fabrication", "block_complete_when_open_gaps_gt_zero"],
+      "properties": {
+        "forbid_zero_qty_masking_on_fabrication": { "const": true },
+        "block_complete_when_open_gaps_gt_zero": { "const": true }
+      }
+    },
+    "station_edge_cases": { "type": "array" }
+  }
+}

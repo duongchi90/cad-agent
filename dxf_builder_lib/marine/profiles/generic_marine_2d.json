@@ -1,0 +1,64 @@
+{
+  "profile_id": "GENERIC_MARINE_2D",
+  "description": "Default vessel-agnostic 2D Marine CAD review profile (no MHH26-189 hardcoded assumptions).",
+  "closed_fabrication_contour_layers": [
+    "SUON",
+    "06_ACTUAL_MATERIAL_EDGE"
+  ],
+  "open_structural_profile_layers": [
+    "CURVES",
+    "01_HULL_MOULDED_LINES",
+    "02_OUTER_FRAME_CONTOUR",
+    "04_THEORETICAL_STRUCTURAL"
+  ],
+  "centerline_or_datum_layers": [
+    "CHUAN"
+  ],
+  "reference_graphic_layers": [
+    "DOTHI",
+    "REF_ENG_GEOM",
+    "REF_ENG_OVERLAY",
+    "RECON_OVERLAY_GEOM"
+  ],
+  "source_witness_layers": [
+    "REVIEW_WITNESS"
+  ],
+  "forbidden_dimstyle_prefixes": [],
+  "forbidden_text_style_prefixes": [],
+  "allowed_dimstyles": null,
+  "expected_used_dimstyles": null,
+  "header_expectations": {
+    "$DIMLFAC": 1.0
+  },
+  "dim_override_policy": {
+    "allow_text_override_regexes": [
+      "^%%[cCdDpP].*<>.*",
+      "^R<>.*",
+      "^\\(.*<>.*\\)$"
+    ],
+    "allowed_dstyle_gcodes": [
+      40,
+      41,
+      42,
+      44,
+      73,
+      74,
+      77,
+      140,
+      147,
+      176,
+      177,
+      178,
+      271
+    ],
+    "forbidden_dstyle_gcodes": [
+      144
+    ]
+  },
+  "identity_policy": {
+    "use_geometry_fingerprint": true,
+    "require_exact_dwg_handle": false
+  },
+  "thk_colors": {},
+  "live_dimlinear_expectations": null
+}

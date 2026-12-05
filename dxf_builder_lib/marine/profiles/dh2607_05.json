@@ -1,0 +1,70 @@
+{
+  "profile_id": "DH2607_05",
+  "description": "DH2607-05 multi-layer workbench profile (calibrated read-only from DH2607_05_F22_F23_DEEP_WORKBENCH.dxf).",
+  "closed_fabrication_contour_layers": [
+    "06_ACTUAL_MATERIAL_EDGE"
+  ],
+  "open_structural_profile_layers": [
+    "01_HULL_MOULDED_LINES",
+    "02_OUTER_FRAME_CONTOUR",
+    "04_THEORETICAL_STRUCTURAL"
+  ],
+  "centerline_or_datum_layers": [
+    "CHUAN",
+    "Duong net dut"
+  ],
+  "reference_graphic_layers": [
+    "REF_ENG_GEOM",
+    "REF_ENG_OVERLAY",
+    "RECON_OVERLAY_GEOM",
+    "RECON_OVERLAY_OUTER",
+    "RECON_OVERLAY_INNER",
+    "DOTHI",
+    "0",
+    "50"
+  ],
+  "source_witness_layers": [
+    "REVIEW_WITNESS"
+  ],
+  "forbidden_dimstyle_prefixes": [],
+  "forbidden_text_style_prefixes": [],
+  "allowed_dimstyles": [
+    "Standard",
+    "1-50",
+    "STANDARD$0"
+  ],
+  "expected_used_dimstyles": [
+    "1-50"
+  ],
+  "header_expectations": {
+    "$DIMLFAC": 1.0,
+    "$DIMBLK": ""
+  },
+  "dim_override_policy": {
+    "allow_text_override_regexes": [
+      "^%%[cCdDpP].*<>.*",
+      "^R<>.*"
+    ],
+    "allowed_dstyle_gcodes": [
+      40,
+      41,
+      73,
+      74,
+      77,
+      140,
+      176,
+      177,
+      178,
+      271
+    ],
+    "forbidden_dstyle_gcodes": [
+      144
+    ]
+  },
+  "identity_policy": {
+    "use_geometry_fingerprint": true,
+    "require_exact_dwg_handle": false
+  },
+  "thk_colors": {},
+  "live_dimlinear_expectations": null
+}
