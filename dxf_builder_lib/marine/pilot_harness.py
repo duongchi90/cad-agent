@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import collections
 import ctypes
-import hashlib
 import json
 import os
 import subprocess
@@ -42,7 +41,6 @@ from .cad_production_gates import (
 )
 from .marine_primitives import (
     carve_concave_arc_notches,
-    interp_x_at_y,
     interp_y_at_x,
     offset_polyline_inward,
     place_outer_margin_anchor,
