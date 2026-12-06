@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+import stat
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -65,12 +66,16 @@ def run_intake_manifest(
         if not p.exists():
             missing_files.append(str(p))
             continue
+        st = p.stat()
+        os_ro = not bool(st.st_mode & stat.S_IWRITE)
         hashed_files.append({
             "name": p.name,
             "path": str(p),
-            "bytes": p.stat().st_size,
+            "bytes": st.st_size,
             "sha256": sha256_file(p),
-            "protection_status": "IMMUTABLE_READ_ONLY",
+            "protection_status": "BASELINE_HASH_CAPTURED_UNVERIFIED",
+            "os_read_only_flag": os_ro,
+            "immutability_verified": False,
         })
 
     hash_manifest = {
@@ -107,7 +112,7 @@ def run_intake_manifest(
         f"# Source Intake Report — {vessel_id} (`run_id={run_id}`)",
         "",
         f"- Execution Mode: `{execution_mode}`",
-        f"- Immutable Sources Hashed: `{len(hashed_files)}` | Missing: `{len(missing_files)}`",
+        f"- Baseline Source Hashes Captured (immutability verified post-run only): `{len(hashed_files)}` | Missing: `{len(missing_files)}`",
         "",
         "| Source File | Bytes | Protection | SHA-256 |",
         "|---|---:|---|---|",

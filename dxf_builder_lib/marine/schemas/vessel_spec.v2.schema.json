@@ -30,7 +30,20 @@
     "handover_status": { "enum": ["PARTIAL", "VERIFIED_COMPLETE"] },
     "governance": {
       "type": "object",
-      "required": ["MARINE", "CNC", "HOLDOUT", "OUTPUT"]
+      "required": ["MARINE", "CNC", "HOLDOUT", "OUTPUT"],
+      "properties": {
+        "MARINE": { "const": "NOT_ADMITTED" },
+        "CNC": { "const": "HOLD" },
+        "HOLDOUT": { "const": "SEALED" },
+        "OUTPUT": { "const": "REVIEW_ONLY" }
+      }
+    },
+    "presentation_profile": {
+      "type": "object",
+      "required": ["profile_id"],
+      "properties": {
+        "profile_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" }
+      }
     },
     "fullship_config": {
       "type": "object",
@@ -71,7 +84,23 @@
         "pilot_stations": { "type": "array", "items": { "type": "integer" } },
         "source_witness_layers": { "type": "array", "items": { "type": "string" } },
         "witness_items": { "type": "array" },
-        "layout": { "type": "object" }
+        "layout": { "type": "object" },
+        "zoom_views": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "title", "stations"],
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.png$",
+                "not": { "pattern": "\\.\\." }
+              },
+              "title": { "type": "string", "minLength": 1 },
+              "stations": { "type": "array", "minItems": 1, "items": { "type": "integer" } }
+            }
+          }
+        }
       }
     },
     "execution_mode_config": {

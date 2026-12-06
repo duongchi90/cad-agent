@@ -4,7 +4,6 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-import ezdxf
 import pytest
 
 from dxf_builder_lib.marine import cad_production_gates as cpg
@@ -13,6 +12,8 @@ from dxf_builder_lib.marine.cad_production_gates import (
     _receipt_native_execution_ok,
     assert_no_source_path_alias,
     create_clean_cad_doc,
+    load_profile,
+    reconcile_native_dxf_docs,
     run_universal_cad_gates,
 )
 
@@ -113,3 +114,72 @@ def test_sec_path_alias_rejects_alias_targets_and_overlapping_write_dirs(tmp_pat
     # Clean separate output directory passes
     out_dir = tmp_path / "clean_out"
     assert_no_source_path_alias([src], write_targets=[out_dir / "candidate.dxf"], write_dirs=[out_dir])
+
+
+def test_sec05_load_profile_rejects_external_and_traversal_paths(tmp_path: Path) -> None:
+    evil = tmp_path / "evil_profile.json"
+    evil.write_text('{"profile_id": "EVIL", "forbidden_dimstyle_prefixes": []}', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="UNTRUSTED_PROFILE_PATH_FORBIDDEN"):
+        load_profile(evil)
+    with pytest.raises(ValueError, match="UNTRUSTED_PROFILE_PATH_FORBIDDEN"):
+        load_profile("../generic_marine_2d.json")
+    assert load_profile("GENERIC_MARINE_2D")["profile_id"] == "GENERIC_MARINE_2D"
+
+
+def test_sec08_assert_no_source_path_alias_blocks_higher_ancestor_write_dirs(tmp_path: Path) -> None:
+    nested_dir = tmp_path / "level1" / "level2"
+    nested_dir.mkdir(parents=True)
+    src = nested_dir / "immutable_source.dxf"
+    src.write_bytes(b"SRC")
+
+    # Root ancestor tmp_path contains nested_dir/immutable_source.dxf -> must raise SOURCE_PATH_ALIAS_FORBIDDEN!
+    with pytest.raises(ValueError, match="SOURCE_PATH_ALIAS_FORBIDDEN"):
+        assert_no_source_path_alias([src], write_dirs=[tmp_path])
+
+    sibling_out = tmp_path / "clean_sibling"
+    assert_no_source_path_alias([src], write_dirs=[sibling_out])
+
+
+def test_int03_reconcile_native_dxf_docs_and_receipt_enforcement() -> None:
+    cand_doc = create_clean_cad_doc(layers=[("SUON", 7, "CONTINUOUS")])
+    cand_doc.modelspace().add_lwpolyline([(0.0, 0.0), (100.0, 0.0), (100.0, 50.0), (0.0, 50.0)], close=True, dxfattribs={"layer": "SUON"})
+    rt_doc = create_clean_cad_doc(layers=[("SUON", 7, "CONTINUOUS")])
+    rt_doc.modelspace().add_lwpolyline([(0.0, 0.0), (100.0, 0.0), (100.0, 50.0), (0.0, 50.0)], close=True, dxfattribs={"layer": "SUON"})
+    live_doc = create_clean_cad_doc(layers=[("SUON", 7, "CONTINUOUS"), ("Dim", 1, "CONTINUOUS")])
+    live_doc.modelspace().add_lwpolyline([(0.0, 0.0), (100.0, 0.0), (100.0, 50.0), (0.0, 50.0)], close=True, dxfattribs={"layer": "SUON"})
+    live_doc.modelspace().add_linear_dim(base=(50.0, -20.0), p1=(0.0, 0.0), p2=(100.0, 0.0), dimstyle="1-50", dxfattribs={"layer": "Dim"}).render()
+
+    rec_g05 = reconcile_native_dxf_docs(
+        cand_doc, rt_doc, fab_layers={"SUON"}, expected_dim_delta=0,
+        source_dxf_sha256="s" * 64, dwg_input_sha256="a" * 64, output_dxf_sha256="b" * 64,
+    )
+    assert rec_g05["status"] == "VERIFIED"
+    rec_g04 = reconcile_native_dxf_docs(
+        rt_doc, live_doc, fab_layers={"SUON"}, expected_dim_delta=1,
+        source_dxf_sha256="s" * 64, dwg_input_sha256="a" * 64, output_dxf_sha256="c" * 64,
+        peer_audit_output_sha256="b" * 64, require_distinct_from_audit=True,
+    )
+    assert rec_g04["status"] == "VERIFIED"
+
+    # Mutated contour fails reconciliation and _receipt_native_execution_ok(require_reconciliation=True)
+    bad_doc = create_clean_cad_doc(layers=[("SUON", 7, "CONTINUOUS")])
+    rec_bad = reconcile_native_dxf_docs(
+        cand_doc, bad_doc, fab_layers={"SUON"}, expected_dim_delta=0,
+        source_dxf_sha256="s" * 64, dwg_input_sha256="a" * 64, output_dxf_sha256="b" * 64,
+    )
+    assert rec_bad["status"] == "FAILED"
+    base_receipt = {
+        "primary_dwg_sha256_before": "a" * 64,
+        "primary_dwg_sha256_after": "a" * 64,
+        "input_sha256": "a" * 64,
+        "input_sha256_after": "a" * 64,
+        "read_only_mask_used": False,
+        "input_immutable": True,
+        "input_mutation_status": "INPUT_IMMUTABLE_VERIFIED",
+        "exit_code": 0,
+        "output_sha256": "b" * 64,
+    }
+    assert _receipt_native_execution_ok(base_receipt, require_reconciliation=True) is False
+    assert _receipt_native_execution_ok({**base_receipt, "reconciliation": rec_bad}, require_reconciliation=True) is False
+    assert _receipt_native_execution_ok({**base_receipt, "reconciliation": rec_g05}, require_reconciliation=True, expect_live_dim_delta=0) is True

@@ -1,7 +1,6 @@
 """Independent unit & negative tests for G10-G15 marine engineering gates."""
 from __future__ import annotations
 
-import copy
 import json
 from pathlib import Path
 
@@ -151,7 +150,8 @@ def test_g10_g13_clean_fixture_passes_and_merges_with_independent_source(tmp_pat
         claimed_status="PARTIAL",
     )
     merged = merge_gate_reports(g01_09, g10_13, run_id="RUN_CLEAN_1")
-    assert merged["overall_pass"] is True
+    assert merged["overall_pass"] is False
+    assert merged["offline_executed_pass"] is True
     assert merged["summary_verdict"] == "PARTIAL_WITH_OPEN_GAPS"
 
 
@@ -298,6 +298,7 @@ def test_g15_catches_stale_dxf_path_and_corrupted_zoom_png_hash(tmp_path: Path) 
         artifact_paths={"ZOOM_MANIFEST": zoom_manifest},
         expected_hashes={"candidate_dxf_sha256": new_sha},
         expected_paths={"dxf_path": new_dxf},
+        expected_view_hashes={"view1.png": png_sha},
     )
     assert rep_bad["status"] == "FAIL"
     assert rep_bad["coherence_verdict"] == "STALE_ARTIFACT_SET"
@@ -319,13 +320,14 @@ def test_g15_catches_stale_dxf_path_and_corrupted_zoom_png_hash(tmp_path: Path) 
         artifact_paths={"ZOOM_MANIFEST": zoom_manifest},
         expected_hashes={"candidate_dxf_sha256": new_sha},
         expected_paths={"dxf_path": new_dxf},
+        expected_view_hashes={"view1.png": png_sha},
     )
     assert rep_ok["status"] == "PASS"
     assert rep_ok["checked_nested_files_count"] == 2
 
 
 def test_g14_catches_bulkhead_3d_mismatch_and_undeclared_witness_gap(tmp_path: Path) -> None:
-    from dxf_builder_lib.marine import HullStationLoft, build_fullship_1to1, load_and_validate_vessel_spec, run_cross_zone_3d_consistency_gate
+    from dxf_builder_lib.marine import build_fullship_1to1, load_and_validate_vessel_spec, run_cross_zone_3d_consistency_gate
     from .test_fullship_builder import _make_v2_spec_and_loft
 
     spec, loft = _make_v2_spec_and_loft()
@@ -467,41 +469,211 @@ def test_g15_rejects_tampered_bom_content_and_run_id_only_artifact(tmp_path: Pat
     assert any(it["reason"] == "MISSING_MANDATORY_FIELD:rows" for it in rep_stripped["stale_items"])
 
 
-def test_merge_gate_reports_fails_closed_on_missing_or_skipped_or_unverified_source() -> None:
-    from dxf_builder_lib.marine.engineering_gates import REQUIRED_FULL_GATE_ROSTER, merge_gate_reports
-
-    all_pass_g01_09 = {
+def _build_full_gate_evidence_fixture() -> tuple[dict, dict, dict]:
+    """Return realistic evidence-backed g01_09, g10_13, extra_ok payloads for fail-closed merger tests."""
+    zero_dim = {
+        "unjustified_text_overrides": 0,
+        "override_hiding_mismatch": 0,
+        "unjustified_dstyle_dims": 0,
+        "wrong_dimstyle": 0,
+        "missing_block": 0,
+    }
+    rec_g05 = {
+        "primary_dwg_sha256_before": "a" * 64,
+        "primary_dwg_sha256_after": "a" * 64,
+        "input_sha256": "a" * 64,
+        "input_sha256_after": "a" * 64,
+        "read_only_mask_used": False,
+        "input_immutable": True,
+        "input_mutation_status": "INPUT_IMMUTABLE_VERIFIED",
+        "exit_code": 0,
+        "output_sha256": "b" * 64,
+        "reconciliation": {
+            "status": "VERIFIED",
+            "fab_contours_reconciled": True,
+            "dwg_input_sha256": "a" * 64,
+            "output_dxf_sha256": "b" * 64,
+            "source_dxf_sha256": "s" * 64,
+            "dim_delta": 0,
+            "distinct_from_audit_dxf": True,
+        },
+    }
+    rec_g04 = {
+        "primary_dwg_sha256_before": "a" * 64,
+        "primary_dwg_sha256_after": "a" * 64,
+        "input_sha256": "a" * 64,
+        "input_sha256_after": "a" * 64,
+        "read_only_mask_used": False,
+        "input_immutable": True,
+        "input_mutation_status": "INPUT_IMMUTABLE_VERIFIED",
+        "exit_code": 0,
+        "output_sha256": "c" * 64,
+        "reconciliation": {
+            "status": "VERIFIED",
+            "fab_contours_reconciled": True,
+            "dwg_input_sha256": "a" * 64,
+            "output_dxf_sha256": "c" * 64,
+            "source_dxf_sha256": "s" * 64,
+            "dim_delta": 1,
+            "distinct_from_audit_dxf": True,
+        },
+    }
+    g01_09 = {
         "overall_pass": True,
         "profile_id": "GENERIC_MARINE_2D",
-        "source_immutability": {"status": "PASS"},
+        "source_immutability": {
+            "status": "PASS",
+            "files": [{"path": "src.dxf", "sha256_before": "s" * 64, "sha256_after": "s" * 64, "unchanged": True, "manifest_match": True}],
+        },
         "status_buckets": {"quarantined_open_gap_count": 0},
-        "gates": {g: {"status": "PASS", **({"native_audit_status": "PASS_0_0"} if g == "G05_NATIVE_AUTOCAD_AUDIT_AND_UTF8" else {})} for g in REQUIRED_FULL_GATE_ROSTER if g.startswith("G0") and g not in ("G00A_INTAKE_AND_SOURCE_HASH", "G00B_DESIGN_INVENTORY_COVERAGE")},
+        "gates": {
+            "G01_CLEAN_STYLES_AND_COUNTS": {"status": "PASS", "disallowed_dimstyles": [], "disallowed_text_styles": []},
+            "G02_HEADER_DIMSTYLE_SYNC": {"status": "PASS", "dxf_header_mismatches": {}, "roundtrip_header_mismatches": {}, "roundtrip_disallowed_dimstyles": []},
+            "G03_DIM_UNIFORMITY_AND_ZERO_OVERRIDES": {"status": "PASS", "dxf_dim_audit": zero_dim, "roundtrip_dim_audit": {**zero_dim, "nonuniform_mtext": 0}},
+            "G04_LIVE_AUTOCAD_DIMLINEAR_SMOKE": {"status": "PASS", "found": True, "unjustified_dstyle_overrides": [], "native_receipt": rec_g04},
+            "G05_NATIVE_AUTOCAD_AUDIT_AND_UTF8": {"status": "PASS", "dxf_utf8_status": "PASS", "native_audit_status": "PASS_0_0", "roundtrip_question_mark_count": 0, "native_receipt": rec_g05},
+            "G06_STRUCTURAL_CONTOUR_INTEGRITY": {"status": "PASS", "open_fabrication_contour_count": 0, "bulge_sample_errors": 0},
+            "G07_SOURCE_TRACEABILITY_AND_HANDLE_SYNC": {"status": "PASS", "fingerprint_mismatch_count": 0, "missing_dxf_entities": 0, "fabrication_color_thickness_mismatches": 0, "missing_or_mismatched_dwg_handles": 0, "zone1_duplicate_part_codes": {}},
+            "G08_PROVISIONAL_ISOLATION_AND_QCVN_HONESTY": {"status": "PASS", "provisional_items_on_fabrication_layers": [], "dishonest_audit_claims": []},
+            "G09_CLAIM_LEVEL_MATRIX": {"status": "PASS", "claimed_status": "PARTIAL", "open_gap_count": 0, "stale_primary_dwg_warning": None},
+        },
     }
-    all_pass_g10_13 = {
+    g10_13 = {
         "overall_pass": True,
-        "gates": {g: {"status": "PASS"} for g in REQUIRED_FULL_GATE_ROSTER if g.startswith(("G10", "G11", "G12", "G13"))},
+        "gates": {
+            "G10_TRUE_SCALE_AND_FABRICATION_COVERAGE": {"status": "PASS", "scale_violation_count": 0, "missing_group_counts": {}, "closed_fabrication_contour_count": 20, "min_closed_contours": 20},
+            "G11_LAYOUT_AND_TEXT_COLLISION": {"status": "PASS", "zone_overlap_count": 0, "panel_overlap_count": 0, "text_collision_count": 0, "dim_mtext_collision_count": 0, "dim_vs_text_collision_count": 0, "text_or_dim_edge_collision_count": 0, "out_of_zone_count": 0},
+            "G12_STRUCTURAL_TOPOLOGY_AND_SEAM": {"status": "PASS", "self_intersection_count": 0, "degenerate_contour_count": 0, "seam_failure_count": 0, "seam_overlap_count": 0, "sn_clearance_failure_count": 0},
+            "G13_DIM_COMPLETENESS_AND_SYNC": {"status": "PASS", "unbound_dimension_count": 0, "missing_dxf_handle_count": 0, "sync_mismatches": [], "missing_zone_dims": {}, "dimension_count": 10, "min_total_dims": 10},
+        },
     }
     extra_ok = {
-        g: {"status": "PASS"}
-        for g in ("G00A_INTAKE_AND_SOURCE_HASH", "G00B_DESIGN_INVENTORY_COVERAGE", "G14_CROSS_ZONE_3D_CONSISTENCY", "G15_ARTIFACT_SET_COHERENCE")
+        "G00A_INTAKE_AND_SOURCE_HASH": {"status": "PASS", "hashed_source_count": 1, "missing_files": [], "source_hashes": {"src.dxf": "s" * 64}},
+        "G00B_DESIGN_INVENTORY_COVERAGE": {"status": "PASS", "station_count": 2, "PRESENT_IN_DESIGN_MISSING_FROM_SPEC": [], "PRESENT_IN_SPEC_NOT_FOUND_IN_DESIGN": [], "AMBIGUOUS_SOURCE": [], "VALUE_MISMATCHES": [], "MISSING_REQUIRED_STATIONS": []},
+        "G14_CROSS_ZONE_3D_CONSISTENCY": {"status": "PASS", "mismatch_count": 0, "checks_performed": 12},
+        "G15_ARTIFACT_SET_COHERENCE": {"status": "PASS", "coherence_verdict": "COHERENT", "stale_count": 0, "checked_artifacts": ["BOM"], "artifact_sha256_map": {"BOM": "d" * 64}},
     }
+    return g01_09, g10_13, extra_ok
 
-    # 1) Missing extra gates -> CANNOT be VERIFIED_COMPLETE
+
+def test_merge_gate_reports_fails_closed_on_missing_or_skipped_or_unverified_source() -> None:
+    all_pass_g01_09, all_pass_g10_13, extra_ok = _build_full_gate_evidence_fixture()
+
+    # 0A) Forged bare {"status": "PASS"} stubs without underlying evidence -> MUST FAIL SEC-03!
+    forged_g10_13 = {"overall_pass": True, "gates": {k: {"status": "PASS"} for k in all_pass_g10_13["gates"]}}
+    m_forged = merge_gate_reports(all_pass_g01_09, forged_g10_13, extra_gates=extra_ok, run_id="R_FORGE")
+    assert m_forged["overall_pass"] is False
+    assert m_forged["offline_executed_pass"] is False
+    assert m_forged["summary_verdict"] == "FAIL"
+    assert len(m_forged["status_buckets"]["evidence_failures"]) >= 4
+
+    # 0B) Forged governance admitting MARINE -> MUST FAIL SEC-02!
+    m_gov = merge_gate_reports(
+        all_pass_g01_09,
+        all_pass_g10_13,
+        extra_gates=extra_ok,
+        run_id="R_GOV",
+        governance={"MARINE": "ADMITTED", "CNC": "HOLD", "HOLDOUT": "SEALED", "OUTPUT": "REVIEW_ONLY"},
+    )
+    assert m_gov["overall_pass"] is False
+    assert m_gov["offline_executed_pass"] is False
+    assert m_gov["summary_verdict"] == "FAIL"
+    assert m_gov["status_buckets"]["governance_violations"] == ["governance.MARINE!=NOT_ADMITTED"]
+
+    # 1) Missing extra gates -> CANNOT be overall_pass or VERIFIED_COMPLETE
     m_missing = merge_gate_reports(all_pass_g01_09, all_pass_g10_13, extra_gates=None, run_id="R1")
+    assert m_missing["overall_pass"] is False
     assert m_missing["summary_verdict"] != "VERIFIED_COMPLETE"
     assert len(m_missing["status_buckets"]["missing_required_gates"]) == 4
 
-    # 2) source_immutability == NOT RUN -> CANNOT be VERIFIED_COMPLETE
-    no_src = {**all_pass_g01_09, "source_immutability": {"status": "NOT RUN"}}
+    # 2) source_immutability == NOT RUN -> overall_pass MUST be False (INT-02)
+    no_src = json.loads(json.dumps(all_pass_g01_09))
+    no_src["source_immutability"] = {"status": "NOT RUN", "files": []}
     m_nosrc = merge_gate_reports(no_src, all_pass_g10_13, extra_gates=extra_ok, run_id="R2")
+    assert m_nosrc["overall_pass"] is False
+    assert m_nosrc["offline_executed_pass"] is True
     assert m_nosrc["summary_verdict"] == "PARTIAL_WITH_OPEN_GAPS"
 
-    # 3) Skipped gate -> CANNOT be VERIFIED_COMPLETE
+    # 3) Skipped / NOT RUN G04 -> overall_pass MUST be False (INT-02)
     skip_g04 = json.loads(json.dumps(all_pass_g01_09))
     skip_g04["gates"]["G04_LIVE_AUTOCAD_DIMLINEAR_SMOKE"] = {"status": "SKIP"}
     m_skip = merge_gate_reports(skip_g04, all_pass_g10_13, extra_gates=extra_ok, run_id="R3")
+    assert m_skip["overall_pass"] is False
+    assert m_skip["offline_executed_pass"] is True
     assert m_skip["summary_verdict"] == "PARTIAL_WITH_OPEN_GAPS"
 
-    # 4) Full clean 17/17 PASS with source_immutability=PASS & native PASS_0_0 -> VERIFIED_COMPLETE
-    m_full = merge_gate_reports(all_pass_g01_09, all_pass_g10_13, extra_gates=extra_ok, run_id="R4")
+    # 4) Full clean 17/17 PASS with reconciled native evidence & enforced governance -> VERIFIED_COMPLETE
+    m_full = merge_gate_reports(
+        all_pass_g01_09,
+        all_pass_g10_13,
+        extra_gates=extra_ok,
+        run_id="R4",
+        governance={"MARINE": "NOT_ADMITTED", "CNC": "HOLD", "HOLDOUT": "SEALED", "OUTPUT": "REVIEW_ONLY"},
+    )
+    assert m_full["overall_pass"] is True
+    assert m_full["offline_executed_pass"] is True
     assert m_full["summary_verdict"] == "VERIFIED_COMPLETE"
+
+
+def test_g15_blocks_untrusted_paths_and_self_authenticated_hashes(tmp_path: Path) -> None:
+    from dxf_builder_lib.marine.cad_production_gates import sha256_file
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_secret = outside_dir / "secret.dxf"
+    outside_secret.write_bytes(b"SECRET_OUTSIDE_ROOT")
+    secret_sha = sha256_file(outside_secret)
+
+    # 1) Untrusted outside path & UNC path in HANDOFF_SUMMARY -> rejected BEFORE reading outside file
+    hs = out_dir / "HANDOFF_SUMMARY.json"
+    hs.write_text(json.dumps({
+        "run_id": "R1",
+        "vessel_id": "V1",
+        "candidate_dxf_sha256": "a" * 64,
+        "source_dxf_sha256": secret_sha,
+        "source_dxf_path": str(outside_secret),
+        "dxf_path": r"\\attacker\share\evil.dxf",
+    }), encoding="utf-8")
+    rep_untrusted = run_artifact_coherence_gate(
+        "R1",
+        {"HANDOFF_SUMMARY": hs},
+        {"candidate_dxf_sha256": "a" * 64, "source_dxf_sha256": secret_sha},
+        allowed_roots=[out_dir],
+    )
+    assert rep_untrusted["status"] == "FAIL"
+    reasons = {it["reason"] for it in rep_untrusted["stale_items"]}
+    assert "UNTRUSTED_REFERENCED_PATH:source_dxf_path" in reasons
+    assert "UNTRUSTED_REFERENCED_PATH:dxf_path" in reasons
+
+    # 2) Self-authenticated oracle / ZOOM_MANIFEST / SOURCE_HASH_MANIFEST without caller pins -> rejected!
+    zoom_png = out_dir / "view1.png"
+    zoom_png.write_bytes(b"PNG")
+    zoom_sha = sha256_file(zoom_png)
+    cand_dxf = out_dir / "cand.dxf"
+    cand_dxf.write_bytes(b"CAND")
+    cand_sha = sha256_file(cand_dxf)
+    zm = out_dir / "ZOOM_MANIFEST.json"
+    zm.write_text(json.dumps({
+        "run_id": "R1",
+        "dxf_path": str(cand_dxf),
+        "views": [{"name": "view1.png", "path": str(zoom_png), "sha256": zoom_sha}],
+    }), encoding="utf-8")
+    shm = out_dir / "SOURCE_HASH_MANIFEST.json"
+    shm.write_text(json.dumps({
+        "run_id": "R1",
+        "vessel_id": "V1",
+        "files": [{"name": "cand.dxf", "path": str(cand_dxf), "sha256": cand_sha, "protection_status": "BASELINE_HASH_CAPTURED_UNVERIFIED"}],
+    }), encoding="utf-8")
+    rep_self = run_artifact_coherence_gate(
+        "R1",
+        {"ZOOM_MANIFEST": zm, "SOURCE_HASH_MANIFEST": shm},
+        {"candidate_dxf_sha256": cand_sha},
+        expected_paths={"dxf_path": cand_dxf},
+        allowed_roots=[out_dir],
+    )
+    assert rep_self["status"] == "FAIL"
+    reasons_self = {it["reason"] for it in rep_self["stale_items"]}
+    assert "UNPINNED_VIEW_HASH:view1.png" in reasons_self
+    assert "UNPINNED_REFERENCED_SOURCE:files:cand.dxf" in reasons_self

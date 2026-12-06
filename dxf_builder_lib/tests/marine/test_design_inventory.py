@@ -4,8 +4,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import ezdxf
-
 from dxf_builder_lib.marine.cad_production_gates import create_clean_cad_doc
 from dxf_builder_lib.marine.design_inventory import (
     check_design_inventory_coverage,
@@ -41,6 +39,9 @@ def test_intake_manifest_captures_hashes_and_flags_missing(tmp_path: Path) -> No
     assert (tmp_path / "out_ok" / "INTAKE_MANIFEST.json").exists()
     assert (tmp_path / "out_ok" / "SOURCE_HASH_MANIFEST.json").exists()
     assert (tmp_path / "out_ok" / "INTAKE_REPORT.md").exists()
+    shm = json.loads((tmp_path / "out_ok" / "SOURCE_HASH_MANIFEST.json").read_text(encoding="utf-8"))
+    assert shm["files"][0]["protection_status"] == "BASELINE_HASH_CAPTURED_UNVERIFIED"
+    assert shm["files"][0]["immutability_verified"] is False
 
     g00a_bad = run_intake_manifest("TEST_VESSEL", [tmp_path / "missing.dxf"], tmp_path / "out_bad", run_id="RUN_02")
     assert g00a_bad["status"] == "FAIL"

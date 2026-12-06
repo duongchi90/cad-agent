@@ -8,6 +8,8 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +31,31 @@ VALID_SOURCES = (
 VALID_CONFIDENCES = ("VERIFIED", "ANSWER_GUIDED", "UNVERIFIED")
 VALID_EXECUTION_MODES = ("BLIND_BENCHMARK", "PRODUCTION_WITH_REF")
 VALID_GAP_CLASSES = ("BLOCKING_GAP", "QUARANTINABLE_GAP", "DOCUMENTATION_GAP")
+REQUIRED_REVIEW_GOVERNANCE = {
+    "MARINE": "NOT_ADMITTED",
+    "CNC": "HOLD",
+    "HOLDOUT": "SEALED",
+    "OUTPUT": "REVIEW_ONLY",
+}
+SAFE_ZOOM_VIEW_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.png$")
+SAFE_PROFILE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_WIN_RESERVED_STEMS = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+V2_REGIME_REQUIRED_KEYS = (
+    "regime_id",
+    "station_start",
+    "station_end",
+    "floor_mode",
+    "floor_height_mm",
+    "girder_x_mm",
+    "inner_wall_x_mm",
+    "deck_beam_depth_mm",
+    "deck_plate_thk_mm",
+    "thk_tag",
+)
 GAP_REGISTRY_REQUIRED_FIELDS = (
     "gap_id",
     "gap_class",
@@ -134,6 +161,34 @@ def classify_spec_gaps(spec: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     return buckets
 
 
+def _is_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _is_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def validate_safe_zoom_view_name(raw_name: Any) -> str:
+    """Validate that a zoom view PNG filename is single-segment and cannot escape out_dir."""
+    if not isinstance(raw_name, str):
+        raise ValueError(f"UNSAFE_ZOOM_VIEW_NAME: {raw_name!r}")
+    name = raw_name.strip()
+    if (
+        not name
+        or name != raw_name
+        or ".." in name
+        or any(sep in name for sep in ("/", "\\", ":"))
+        or any(ord(ch) < 32 for ch in name)
+        or not SAFE_ZOOM_VIEW_NAME_RE.fullmatch(name)
+    ):
+        raise ValueError(f"UNSAFE_ZOOM_VIEW_NAME: {raw_name!r}")
+    stem = name.rsplit(".", 1)[0].split(".", 1)[0].upper()
+    if stem in _WIN_RESERVED_STEMS:
+        raise ValueError(f"UNSAFE_ZOOM_VIEW_NAME: {raw_name!r}")
+    return name
+
+
 def load_and_validate_vessel_spec(path_or_dict: Path | str | dict[str, Any]) -> dict[str, Any]:
     """Load and strictly validate a VESSEL_SPEC v1 payload, returning a normalized copy with `_meta.spec_sha256`."""
     if isinstance(path_or_dict, (str, Path)):
@@ -164,10 +219,52 @@ def load_and_validate_vessel_spec(path_or_dict: Path | str | dict[str, Any]) -> 
         miss_fcfg = [k for k in req_fcfg if k not in fcfg]
         if miss_fcfg:
             raise ValueError(f"VESSEL_SPEC v2 fullship_config missing required keys: {miss_fcfg}")
-        if float(fcfg["pitch_mm"]) <= 0.0:
-            raise ValueError("VESSEL_SPEC v2 fullship_config.pitch_mm must be > 0")
+        if not _is_num(fcfg["pitch_mm"]) or float(fcfg["pitch_mm"]) <= 0.0:
+            raise ValueError("VESSEL_SPEC v2 fullship_config.pitch_mm must be finite > 0")
+        if not _is_num(fcfg["cl_x"]):
+            raise ValueError("VESSEL_SPEC v2 fullship_config.cl_x must be finite numeric")
         if not isinstance(fcfg["regimes"], list) or len(fcfg["regimes"]) == 0:
             raise ValueError("VESSEL_SPEC v2 fullship_config.regimes must be a non-empty list")
+        for r_idx, reg in enumerate(fcfg["regimes"]):
+            if not isinstance(reg, dict):
+                raise ValueError(f"VESSEL_SPEC v2 fullship_config.regimes[{r_idx}] must be an object")
+            miss_r = [rk for rk in V2_REGIME_REQUIRED_KEYS if rk not in reg]
+            if miss_r:
+                raise ValueError(f"VESSEL_SPEC v2 regimes[{r_idx}] missing required keys: {miss_r}")
+            for str_k in ("regime_id", "floor_mode", "thk_tag"):
+                if not isinstance(reg[str_k], str) or not reg[str_k].strip():
+                    raise ValueError(f"VESSEL_SPEC v2 regimes[{r_idx}].{str_k} must be non-empty string")
+            if not _is_int(reg["station_start"]) or not _is_int(reg["station_end"]) or reg["station_start"] > reg["station_end"]:
+                raise ValueError(f"VESSEL_SPEC v2 regimes[{r_idx}] invalid station_start/station_end")
+            for num_k in ("floor_height_mm", "inner_wall_x_mm", "deck_beam_depth_mm", "deck_plate_thk_mm"):
+                if not _is_num(reg[num_k]):
+                    raise ValueError(f"VESSEL_SPEC v2 regimes[{r_idx}].{num_k} must be numeric")
+            if not isinstance(reg["girder_x_mm"], list) or not all(_is_num(gx) for gx in reg["girder_x_mm"]):
+                raise ValueError(f"VESSEL_SPEC v2 regimes[{r_idx}].girder_x_mm must be numeric list")
+        for obj_list_k in ("longitudinal_girders", "side_stringers", "bulkheads"):
+            if not isinstance(fcfg[obj_list_k], list) or not all(isinstance(it, dict) for it in fcfg[obj_list_k]):
+                raise ValueError(f"VESSEL_SPEC v2 fullship_config.{obj_list_k} must be a list of objects")
+        for opt_obj_list_k in ("datum_longitudinal_members", "witness_items"):
+            if opt_obj_list_k in fcfg and (not isinstance(fcfg[opt_obj_list_k], list) or not all(isinstance(it, dict) for it in fcfg[opt_obj_list_k])):
+                raise ValueError(f"VESSEL_SPEC v2 fullship_config.{opt_obj_list_k} must be a list of objects")
+        if "pilot_stations" in fcfg and (not isinstance(fcfg["pilot_stations"], list) or not all(_is_int(s) for s in fcfg["pilot_stations"])):
+            raise ValueError("VESSEL_SPEC v2 fullship_config.pilot_stations must be an integer list")
+        if "source_witness_layers" in fcfg and (not isinstance(fcfg["source_witness_layers"], list) or not all(isinstance(s, str) and s.strip() for s in fcfg["source_witness_layers"])):
+            raise ValueError("VESSEL_SPEC v2 fullship_config.source_witness_layers must be a list of non-empty strings")
+        if "layout" in fcfg and not isinstance(fcfg["layout"], dict):
+            raise ValueError("VESSEL_SPEC v2 fullship_config.layout must be an object")
+        if "zoom_views" in fcfg:
+            zvs = fcfg["zoom_views"]
+            if not isinstance(zvs, list):
+                raise ValueError("VESSEL_SPEC v2 fullship_config.zoom_views must be a list")
+            for z_idx, zv in enumerate(zvs):
+                if not isinstance(zv, dict):
+                    raise ValueError(f"VESSEL_SPEC v2 zoom_views[{z_idx}] must be an object")
+                validate_safe_zoom_view_name(zv.get("name"))
+                if not isinstance(zv.get("title"), str) or not zv["title"].strip():
+                    raise ValueError(f"VESSEL_SPEC v2 zoom_views[{z_idx}].title must be non-empty string")
+                if not isinstance(zv.get("stations"), list) or not zv["stations"] or not all(_is_int(s) for s in zv["stations"]):
+                    raise ValueError(f"VESSEL_SPEC v2 zoom_views[{z_idx}].stations must be a non-empty integer list")
 
     if not str(data.get("vessel_id", "")).strip():
         raise ValueError("VESSEL_SPEC vessel_id must be non-empty")
@@ -175,9 +272,14 @@ def load_and_validate_vessel_spec(path_or_dict: Path | str | dict[str, Any]) -> 
         raise ValueError("VESSEL_SPEC spec_version must be non-empty")
 
     gov = data["governance"]
-    for gk in ("MARINE", "CNC", "HOLDOUT", "OUTPUT"):
-        if not isinstance(gov, dict) or not str(gov.get(gk, "")).strip():
-            raise ValueError(f"VESSEL_SPEC governance.{gk} is required")
+    if not isinstance(gov, dict):
+        raise ValueError("GOVERNANCE_POLICY_VIOLATION: governance must be an object")
+    for gk, req_val in REQUIRED_REVIEW_GOVERNANCE.items():
+        actual_val = str(gov.get(gk, "")).strip().upper()
+        if actual_val != req_val:
+            raise ValueError(f"GOVERNANCE_POLICY_VIOLATION: governance.{gk} must be {req_val!r}, got {gov.get(gk)!r}")
+    if "NO_AUTO_MERGE" in gov and gov["NO_AUTO_MERGE"] not in (True, "YES", "yes", "true", "TRUE"):
+        raise ValueError(f"GOVERNANCE_POLICY_VIOLATION: governance.NO_AUTO_MERGE cannot be {gov['NO_AUTO_MERGE']!r}")
 
     if not isinstance(data["station_regimes"], list) or len(data["station_regimes"]) == 0:
         raise ValueError("VESSEL_SPEC station_regimes must be a non-empty list")
@@ -199,10 +301,13 @@ def load_and_validate_vessel_spec(path_or_dict: Path | str | dict[str, Any]) -> 
         raise ValueError("VESSEL_SPEC plate_extraction.arrow_outside_contour must be bool")
 
     pp = data["presentation_profile"]
-    if not isinstance(pp, dict) or not str(pp.get("profile_id", "")).strip():
+    if not isinstance(pp, dict) or not isinstance(pp.get("profile_id"), str) or not pp["profile_id"].strip():
         raise ValueError("VESSEL_SPEC presentation_profile.profile_id is required")
-    # Verify referenced profile JSON exists
-    load_profile(str(pp["profile_id"]))
+    pid_norm = pp["profile_id"].strip()
+    if not SAFE_PROFILE_ID_RE.fullmatch(pid_norm):
+        raise ValueError(f"UNTRUSTED_PROFILE_PATH_FORBIDDEN: invalid profile_id {pp['profile_id']!r}")
+    # Verify referenced bundled profile JSON exists (no arbitrary path traversal)
+    load_profile(pid_norm, allow_external_profile_path=False)
 
     bindings = data["source_binding"]
     if not isinstance(bindings, list) or len(bindings) == 0:

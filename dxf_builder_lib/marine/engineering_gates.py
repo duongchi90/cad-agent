@@ -26,13 +26,14 @@ import ezdxf
 from .cad_production_gates import (
     _classify_lwpolyline_role,
     _extract_source_records,
+    _receipt_native_execution_ok,
     load_profile,
     sample_lwpolyline_bulge_safe,
     sha256_file,
 )
 from .hull_loft import HullStationLoft
-from .marine_primitives import interp_y_at_x, point_in_polygon
-from .vessel_spec import collect_spec_open_gaps
+from .marine_primitives import point_in_polygon
+from .vessel_spec import REQUIRED_REVIEW_GOVERNANCE, collect_spec_open_gaps, validate_safe_zoom_view_name
 
 _STATION_CODE_RE = re.compile(r"^FR_(\d+)-(.+)$")
 _NUM_ONLY_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
@@ -559,7 +560,6 @@ def run_engineering_gates(
                         })
 
             # Check 3B strip lengths against independent source loft slicing
-            pitch_mm = float(spec["fullship_config"]["pitch_mm"])
             expected_strips: dict[str, tuple[float, float]] = {}
             for gcfg in spec["fullship_config"].get("longitudinal_girders") or []:
                 runs = src_loft.slice_longitudinal_girder(
@@ -1199,7 +1199,7 @@ def run_cross_zone_3d_consistency_gate(
         mismatches.append({"check": "UNIQUE_PART_CODE", "detail": f"{len(by_code)} unique vs {len(suon_parts)} total"})
 
     # 1) 3A DN bay interruptions match 3B CD girder X coordinates & Z elevations
-    dx3b, dy3b = 0.0, 0.0
+    dx3b = 0.0
     if "3B_LONGITUDINAL" in zone_bboxes:
         dx3b = float(zone_bboxes["3B_LONGITUDINAL"][0])
     for gcfg in fcfg.get("longitudinal_girders") or []:
@@ -1225,7 +1225,7 @@ def run_cross_zone_3d_consistency_gate(
                 continue
             for st_key, org in list(station_origins.items())[::10]:
                 st_idx = int(st_key)
-                ox, oy = float(org[0]), float(org[1])
+                ox = float(org[0])
                 if gx > 1.0:
                     dn_codes = [c for c in by_code if c.startswith(f"FR_{st_idx:03d}-DN-")]
                     for dc in dn_codes:
@@ -1428,8 +1428,12 @@ def run_artifact_coherence_gate(
     expected_paths: dict[str, Path | None] | None = None,
     expected_artifact_hashes: dict[str, str] | None = None,
     required_fields_by_artifact: dict[str, Sequence[str]] | None = None,
+    *,
+    allowed_roots: Sequence[Path] | None = None,
+    expected_view_hashes: dict[str, str] | None = None,
+    expected_source_hashes: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Gate G15: Verify every handover artifact shares run_id, exact paths, mandatory fields, and on-disk SHA-256."""
+    """Gate G15: Verify every handover artifact shares run_id, trusted paths, mandatory fields, and external disk SHA-256."""
     stale_items: list[dict[str, Any]] = []
     checked: list[str] = []
     artifact_sha256_map: dict[str, str] = {}
@@ -1442,9 +1446,60 @@ def run_artifact_coherence_gate(
         for k, flds in required_fields_by_artifact.items():
             req_field_map[k] = tuple(flds)
 
+    trusted_roots = (
+        [Path(r).resolve() for r in allowed_roots]
+        if allowed_roots is not None
+        else list({p.resolve().parent for p in artifact_paths.values()})
+    )
+    norm_roots = [os.path.normcase(str(r)) for r in trusted_roots]
+    exact_allowed_files: set[str] = {
+        _norm_abs_path(ep) for ep in exp_paths.values() if ep is not None
+    }
+    ext_src_pins: dict[str, str] = {}
+    if expected_paths and exp_paths.get("source_dxf_path") is not None and expected_hashes.get("source_dxf_sha256"):
+        src_p = Path(str(exp_paths["source_dxf_path"]))
+        ext_src_pins[os.path.normcase(str(src_p.resolve()))] = str(expected_hashes["source_dxf_sha256"])
+        ext_src_pins[src_p.name.lower()] = str(expected_hashes["source_dxf_sha256"])
+        exact_allowed_files.add(_norm_abs_path(src_p))
+    if expected_source_hashes:
+        for sk, sv in expected_source_hashes.items():
+            if not sv:
+                continue
+            sp = Path(str(sk))
+            exact_allowed_files.add(_norm_abs_path(sp))
+            ext_src_pins[os.path.normcase(str(sp.resolve()))] = str(sv)
+            ext_src_pins[sp.name.lower()] = str(sv)
+
+    def _is_trusted_ref_path(raw_path: Any) -> tuple[bool, Path | None]:
+        raw_s = str(raw_path).strip()
+        if not raw_s or "\x00" in raw_s or raw_s.startswith(("\\\\", "//")):
+            return False, None
+        ref_p = Path(raw_s)
+        if ref_p.is_symlink():
+            return False, None
+        try:
+            rp = ref_p.resolve()
+        except OSError:
+            return False, None
+        rn = os.path.normcase(str(rp))
+        if rn in exact_allowed_files:
+            return True, rp
+        for nr in norm_roots:
+            nr_prefix = nr.rstrip("\\/") + os.sep
+            if rn == nr or rn.startswith(nr_prefix):
+                return True, rp
+        return False, None
+
     def _check_file_ref(artifact_lbl: str, field_key: str, raw_path: Any, exp_path_key: str | None, exp_hash: str | None) -> None:
         nonlocal checked_nested_files_count
-        ref_p = Path(str(raw_path))
+        trusted, ref_p = _is_trusted_ref_path(raw_path)
+        if not trusted or ref_p is None:
+            stale_items.append({
+                "artifact": artifact_lbl,
+                "reason": f"UNTRUSTED_REFERENCED_PATH:{field_key}",
+                "path": str(raw_path),
+            })
+            return
         if exp_path_key and exp_paths.get(exp_path_key) is not None:
             if _norm_abs_path(ref_p) != _norm_abs_path(exp_paths[exp_path_key]):  # type: ignore[arg-type]
                 stale_items.append({
@@ -1526,7 +1581,7 @@ def run_artifact_coherence_gate(
                         "actual_sha256": data[cand_key],
                     })
 
-        # Verify path fields & re-hash referenced CAD files directly on disk
+        # Verify path fields & re-hash referenced CAD files directly on disk using caller-pinned paths/hashes only
         is_oracle_doc = label == "NEGATIVE_ORACLE_CHECK" or bool(data.get("oracle_dxf_path"))
         for fkey, ep_key, eh_key in (
             ("dxf_path", "dxf_path", "candidate_dxf_sha256"),
@@ -1537,14 +1592,26 @@ def run_artifact_coherence_gate(
         ):
             if data.get(fkey):
                 if is_oracle_doc and fkey == "dxf_path":
-                    _check_file_ref(label, fkey, data[fkey], None, data.get("oracle_dxf_sha256"))
+                    pin_oracle_sha = expected_hashes.get("oracle_dxf_sha256")
+                    if exp_paths.get("oracle_dxf_path") is None or not pin_oracle_sha:
+                        stale_items.append({"artifact": label, "reason": f"UNPINNED_REFERENCED_HASH:{fkey}"})
+                    else:
+                        _check_file_ref(label, fkey, data[fkey], "oracle_dxf_path", pin_oracle_sha)
                 else:
-                    _check_file_ref(label, fkey, data[fkey], ep_key, expected_hashes.get(eh_key))
+                    pin_sha = expected_hashes.get(eh_key)
+                    if not pin_sha:
+                        stale_items.append({"artifact": label, "reason": f"UNPINNED_REFERENCED_HASH:{fkey}"})
+                    else:
+                        _check_file_ref(label, fkey, data[fkey], ep_key, pin_sha)
 
         if data.get("oracle_dxf_path"):
-            _check_file_ref(label, "oracle_dxf_path", data["oracle_dxf_path"], None, data.get("oracle_dxf_sha256"))
+            pin_oracle_sha = expected_hashes.get("oracle_dxf_sha256")
+            if exp_paths.get("oracle_dxf_path") is None or not pin_oracle_sha:
+                stale_items.append({"artifact": label, "reason": "UNPINNED_REFERENCED_HASH:oracle_dxf_path"})
+            else:
+                _check_file_ref(label, "oracle_dxf_path", data["oracle_dxf_path"], "oracle_dxf_path", pin_oracle_sha)
 
-        # Re-hash every rendered PNG listed inside ZOOM_MANIFEST.json
+        # Re-hash every rendered PNG listed inside ZOOM_MANIFEST.json against caller-pinned hashes & trusted roots
         if label == "ZOOM_MANIFEST" or isinstance(data.get("views"), list):
             views = data.get("views")
             if not isinstance(views, list) or len(views) == 0:
@@ -1554,29 +1621,63 @@ def run_artifact_coherence_gate(
                     vp_raw = vw.get("path") if isinstance(vw, dict) else None
                     v_sha = vw.get("sha256") if isinstance(vw, dict) else None
                     v_name = vw.get("name", "unknown") if isinstance(vw, dict) else "unknown"
-                    if not vp_raw:
-                        stale_items.append({"artifact": label, "reason": f"MISSING_VIEW_PATH:{v_name}"})
+                    try:
+                        safe_vname = validate_safe_zoom_view_name(v_name)
+                    except ValueError:
+                        stale_items.append({"artifact": label, "reason": f"UNSAFE_VIEW_NAME:{v_name}"})
                         continue
-                    vp = Path(str(vp_raw))
+                    if not vp_raw:
+                        stale_items.append({"artifact": label, "reason": f"MISSING_VIEW_PATH:{safe_vname}"})
+                        continue
+                    trusted_vp, vp = _is_trusted_ref_path(vp_raw)
+                    if not trusted_vp or vp is None:
+                        stale_items.append({"artifact": label, "reason": f"UNTRUSTED_REFERENCED_PATH:view:{safe_vname}", "path": str(vp_raw)})
+                        continue
+                    if vp.name != safe_vname:
+                        stale_items.append({"artifact": label, "reason": f"VIEW_FILENAME_MISMATCH:{safe_vname}", "path": str(vp)})
+                        continue
+                    if expected_view_hashes is None or safe_vname not in expected_view_hashes or not expected_view_hashes[safe_vname]:
+                        stale_items.append({"artifact": label, "reason": f"UNPINNED_VIEW_HASH:{safe_vname}"})
+                        continue
                     if not vp.exists():
-                        stale_items.append({"artifact": label, "reason": f"MISSING_VIEW_FILE:{v_name}", "path": str(vp)})
+                        stale_items.append({"artifact": label, "reason": f"MISSING_VIEW_FILE:{safe_vname}", "path": str(vp)})
                         continue
                     checked_nested_files_count += 1
                     disk_png_sha = sha256_file(vp)
-                    if not v_sha or disk_png_sha != v_sha:
+                    pinned_png_sha = expected_view_hashes[safe_vname]
+                    if disk_png_sha != pinned_png_sha or not v_sha or v_sha != pinned_png_sha:
                         stale_items.append({
                             "artifact": label,
-                            "reason": f"VIEW_HASH_MISMATCH:{v_name}",
-                            "expected_sha256": disk_png_sha,
-                            "actual_sha256": v_sha,
+                            "reason": f"VIEW_HASH_MISMATCH:{safe_vname}",
+                            "expected_sha256": pinned_png_sha,
+                            "actual_sha256": disk_png_sha if disk_png_sha != pinned_png_sha else v_sha,
                         })
 
-        # Re-hash nested source manifests (SOURCE_HASH_MANIFEST.json / INTAKE_MANIFEST.json)
+        # Re-hash nested source manifests (SOURCE_HASH_MANIFEST.json / INTAKE_MANIFEST.json) with external pin
         for list_key in ("files", "sources"):
             if isinstance(data.get(list_key), list):
                 for sf in data[list_key]:
                     if isinstance(sf, dict) and sf.get("path"):
-                        _check_file_ref(label, f"{list_key}:{sf.get('name', 'src')}", sf["path"], None, sf.get("sha256"))
+                        sf_path = Path(str(sf["path"]))
+                        sf_name = str(sf.get("name") or sf_path.name)
+                        ext_pin = (
+                            ext_src_pins.get(os.path.normcase(str(sf_path.resolve())))
+                            if _is_trusted_ref_path(sf["path"])[0]
+                            else None
+                        )
+                        if not ext_pin:
+                            ext_pin = ext_src_pins.get(sf_name.lower())
+                        if not ext_pin:
+                            stale_items.append({"artifact": label, "reason": f"UNPINNED_REFERENCED_SOURCE:{list_key}:{sf_name}"})
+                            continue
+                        if sf.get("sha256") != ext_pin:
+                            stale_items.append({
+                                "artifact": label,
+                                "reason": f"SOURCE_MANIFEST_PIN_MISMATCH:{sf_name}",
+                                "expected_sha256": ext_pin,
+                                "actual_sha256": sf.get("sha256"),
+                            })
+                        _check_file_ref(label, f"{list_key}:{sf_name}", sf["path"], None, ext_pin)
 
     # Verify HANDOFF_SUMMARY.artifact_sha256_map binds every handover artifact's exact on-disk SHA-256
     hs_data = parsed_artifacts.get("HANDOFF_SUMMARY")
@@ -1609,12 +1710,168 @@ def run_artifact_coherence_gate(
     }
 
 
+def _is_nonneg_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _validate_gate_evidence(merged_gates: dict[str, Any], g01_09: dict[str, Any]) -> list[str]:
+    """Verify concrete metrics/receipts for every gate claiming PASS (blocks forged PASS stubs)."""
+    failures: list[str] = []
+
+    src_immut = g01_09.get("source_immutability") or {}
+    if src_immut.get("status") == "PASS":
+        sfiles = src_immut.get("files")
+        if not isinstance(sfiles, list) or len(sfiles) == 0:
+            failures.append("source_immutability:MISSING_FILES")
+        else:
+            for item in sfiles:
+                if not isinstance(item, dict) or item.get("unchanged") is not True or item.get("manifest_match") is not True:
+                    failures.append("source_immutability:UNVERIFIED_FILE_ENTRY")
+                    break
+                sb, sa = item.get("sha256_before"), item.get("sha256_after")
+                if not sb or not sa or sb != sa:
+                    failures.append("source_immutability:SHA_MISMATCH_OR_EMPTY")
+                    break
+
+    def _chk_zero(gid: str, v: dict[str, Any], keys: Sequence[str]) -> None:
+        for k in keys:
+            if not _is_nonneg_int(v.get(k)) or v.get(k) != 0:
+                failures.append(f"{gid}:{k}")
+
+    if (v := merged_gates.get("G00A_INTAKE_AND_SOURCE_HASH")) and v.get("status") == "PASS":
+        if not _is_nonneg_int(v.get("hashed_source_count")) or v["hashed_source_count"] < 1:
+            failures.append("G00A:hashed_source_count")
+        if v.get("missing_files") != []:
+            failures.append("G00A:missing_files")
+        if not isinstance(v.get("source_hashes"), dict) or not v["source_hashes"]:
+            failures.append("G00A:source_hashes")
+
+    if (v := merged_gates.get("G00B_DESIGN_INVENTORY_COVERAGE")) and v.get("status") == "PASS":
+        if not _is_nonneg_int(v.get("station_count")):
+            failures.append("G00B:station_count")
+        for lk in (
+            "PRESENT_IN_DESIGN_MISSING_FROM_SPEC",
+            "PRESENT_IN_SPEC_NOT_FOUND_IN_DESIGN",
+            "AMBIGUOUS_SOURCE",
+            "VALUE_MISMATCHES",
+            "MISSING_REQUIRED_STATIONS",
+        ):
+            if v.get(lk) != []:
+                failures.append(f"G00B:{lk}")
+
+    if (v := merged_gates.get("G01_CLEAN_STYLES_AND_COUNTS")) and v.get("status") == "PASS":
+        if v.get("disallowed_dimstyles") != [] or v.get("disallowed_text_styles") != []:
+            failures.append("G01:disallowed_styles")
+
+    if (v := merged_gates.get("G02_HEADER_DIMSTYLE_SYNC")) and v.get("status") == "PASS":
+        if v.get("dxf_header_mismatches") != {} or v.get("roundtrip_header_mismatches") != {} or v.get("roundtrip_disallowed_dimstyles") != []:
+            failures.append("G02:header_or_roundtrip_mismatch")
+
+    if (v := merged_gates.get("G03_DIM_UNIFORMITY_AND_ZERO_OVERRIDES")) and v.get("status") == "PASS":
+        da = v.get("dxf_dim_audit")
+        err_ks = ("unjustified_text_overrides", "override_hiding_mismatch", "unjustified_dstyle_dims", "wrong_dimstyle", "missing_block")
+        if not isinstance(da, dict) or any(not _is_nonneg_int(da.get(k)) or da.get(k) != 0 for k in err_ks):
+            failures.append("G03:dxf_dim_audit")
+        rt_da = v.get("roundtrip_dim_audit")
+        if rt_da is not None:
+            if not isinstance(rt_da, dict) or any(not _is_nonneg_int(rt_da.get(k)) or rt_da.get(k) != 0 for k in (*err_ks, "nonuniform_mtext")):
+                failures.append("G03:roundtrip_dim_audit")
+
+    if (v := merged_gates.get("G04_LIVE_AUTOCAD_DIMLINEAR_SMOKE")) and v.get("status") == "PASS":
+        if v.get("found") is not True or v.get("unjustified_dstyle_overrides") != []:
+            failures.append("G04:live_dimlinear_evidence")
+        elif not _receipt_native_execution_ok(v.get("native_receipt"), require_reconciliation=True, expect_live_dim_delta=1):
+            failures.append("G04:native_receipt_reconciliation")
+
+    if (v := merged_gates.get("G05_NATIVE_AUTOCAD_AUDIT_AND_UTF8")) and v.get("status") == "PASS":
+        if v.get("dxf_utf8_status") != "PASS":
+            failures.append("G05:dxf_utf8_status")
+        nat = v.get("native_audit_status")
+        if nat == "NOT RUN":
+            if not _is_nonneg_int(v.get("question_mark_count")) or v.get("question_mark_count") != 0:
+                failures.append("G05:question_mark_count")
+        elif nat in ("PASS", "PASS_0_0"):
+            if not _is_nonneg_int(v.get("roundtrip_question_mark_count")) or v.get("roundtrip_question_mark_count") != 0:
+                failures.append("G05:roundtrip_question_mark_count")
+            if not _receipt_native_execution_ok(v.get("native_receipt"), require_reconciliation=True, expect_live_dim_delta=0):
+                failures.append("G05:native_receipt_reconciliation")
+        else:
+            failures.append("G05:native_audit_status")
+
+    g04_v = merged_gates.get("G04_LIVE_AUTOCAD_DIMLINEAR_SMOKE") or {}
+    g05_v = merged_gates.get("G05_NATIVE_AUTOCAD_AUDIT_AND_UTF8") or {}
+    if g04_v.get("status") == "PASS" and g05_v.get("native_audit_status") in ("PASS", "PASS_0_0"):
+        r4 = g04_v.get("native_receipt") or {}
+        r5 = g05_v.get("native_receipt") or {}
+        if not r4.get("input_sha256") or r4.get("input_sha256") != r5.get("input_sha256"):
+            failures.append("G04_G05:dwg_input_sha256_mismatch")
+
+    if (v := merged_gates.get("G06_STRUCTURAL_CONTOUR_INTEGRITY")) and v.get("status") == "PASS":
+        _chk_zero("G06", v, ("open_fabrication_contour_count", "bulge_sample_errors"))
+
+    if (v := merged_gates.get("G07_SOURCE_TRACEABILITY_AND_HANDLE_SYNC")) and v.get("status") == "PASS":
+        _chk_zero("G07", v, ("fingerprint_mismatch_count", "missing_dxf_entities", "fabrication_color_thickness_mismatches", "missing_or_mismatched_dwg_handles"))
+        if v.get("zone1_duplicate_part_codes") != {}:
+            failures.append("G07:zone1_duplicate_part_codes")
+
+    if (v := merged_gates.get("G08_PROVISIONAL_ISOLATION_AND_QCVN_HONESTY")) and v.get("status") == "PASS":
+        if v.get("provisional_items_on_fabrication_layers") != [] or v.get("dishonest_audit_claims") != []:
+            failures.append("G08:provisional_or_dishonest")
+
+    if (v := merged_gates.get("G09_CLAIM_LEVEL_MATRIX")) and v.get("status") == "PASS":
+        claimed = str(v.get("claimed_status", "")).upper()
+        og = v.get("open_gap_count")
+        if not claimed or not _is_nonneg_int(og):
+            failures.append("G09:claimed_or_open_gap_count")
+        elif claimed == "COMPLETE" and (og > 0 or v.get("stale_primary_dwg_warning") is not None):
+            failures.append("G09:complete_with_gaps_or_stale_dwg")
+
+    if (v := merged_gates.get("G10_TRUE_SCALE_AND_FABRICATION_COVERAGE")) and v.get("status") == "PASS":
+        _chk_zero("G10", v, ("scale_violation_count",))
+        if v.get("missing_group_counts") != {}:
+            failures.append("G10:missing_group_counts")
+        cc = v.get("closed_fabrication_contour_count")
+        mc = v.get("min_closed_contours")
+        if not _is_nonneg_int(cc) or not _is_nonneg_int(mc) or cc < mc:
+            failures.append("G10:closed_fabrication_contour_count")
+
+    if (v := merged_gates.get("G11_LAYOUT_AND_TEXT_COLLISION")) and v.get("status") == "PASS":
+        _chk_zero("G11", v, ("zone_overlap_count", "panel_overlap_count", "text_collision_count", "dim_mtext_collision_count", "dim_vs_text_collision_count", "text_or_dim_edge_collision_count", "out_of_zone_count"))
+
+    if (v := merged_gates.get("G12_STRUCTURAL_TOPOLOGY_AND_SEAM")) and v.get("status") == "PASS":
+        _chk_zero("G12", v, ("self_intersection_count", "degenerate_contour_count", "seam_failure_count", "seam_overlap_count", "sn_clearance_failure_count"))
+
+    if (v := merged_gates.get("G13_DIM_COMPLETENESS_AND_SYNC")) and v.get("status") == "PASS":
+        _chk_zero("G13", v, ("unbound_dimension_count", "missing_dxf_handle_count"))
+        if v.get("sync_mismatches") != [] or v.get("missing_zone_dims") != {}:
+            failures.append("G13:sync_or_zone_dims")
+        dc = v.get("dimension_count")
+        mtd = v.get("min_total_dims")
+        if not _is_nonneg_int(dc) or not _is_nonneg_int(mtd) or dc < mtd:
+            failures.append("G13:dimension_count")
+
+    if (v := merged_gates.get("G14_CROSS_ZONE_3D_CONSISTENCY")) and v.get("status") == "PASS":
+        _chk_zero("G14", v, ("mismatch_count",))
+        if not _is_nonneg_int(v.get("checks_performed")) or v["checks_performed"] < 1:
+            failures.append("G14:checks_performed")
+
+    if (v := merged_gates.get("G15_ARTIFACT_SET_COHERENCE")) and v.get("status") == "PASS":
+        _chk_zero("G15", v, ("stale_count",))
+        ca = v.get("checked_artifacts")
+        am = v.get("artifact_sha256_map")
+        if v.get("coherence_verdict") != "COHERENT" or not isinstance(ca, list) or len(ca) == 0 or not isinstance(am, dict) or len(am) < len(ca):
+            failures.append("G15:coherence_evidence")
+
+    return failures
+
+
 def merge_gate_reports(
     g01_09: dict[str, Any],
     g10_13: dict[str, Any],
     extra_gates: dict[str, Any] | None = None,
     gap_counts_by_class: dict[str, int] | None = None,
     run_id: str = "",
+    governance: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Merge universal CAD gates + engineering gates + intake/coherence gates fail-closed."""
     merged_gates: dict[str, Any] = {}
@@ -1637,37 +1894,55 @@ def merge_gate_reports(
     open_gaps = int((g01_09.get("status_buckets") or {}).get("quarantined_open_gap_count", 0))
     blocking_gaps = int((gap_counts_by_class or {}).get("BLOCKING_GAP", 0))
 
+    governance_violations: list[str] = []
+    if governance is not None:
+        if not isinstance(governance, dict):
+            governance_violations.append("governance:NOT_OBJECT")
+        else:
+            for gk, req_val in REQUIRED_REVIEW_GOVERNANCE.items():
+                if str(governance.get(gk, "")).strip().upper() != req_val:
+                    governance_violations.append(f"governance.{gk}!={req_val}")
+            if "NO_AUTO_MERGE" in governance and governance["NO_AUTO_MERGE"] not in (True, "YES", "yes", "true", "TRUE"):
+                governance_violations.append("governance.NO_AUTO_MERGE!=YES")
+
+    evidence_failures = _validate_gate_evidence(merged_gates, g01_09)
     missing_required_gates = [g for g in REQUIRED_FULL_GATE_ROSTER if g not in merged_gates]
     src_status = (g01_09.get("source_immutability") or {}).get("status")
     src_not_failed = src_status != "FAIL"
-    src_verified_pass = src_status == "PASS"
+    src_verified_pass = (src_status == "PASS") and ("source_immutability:" not in "|".join(evidence_failures))
     extra_ok = all(v.get("status") == "PASS" for v in (extra_gates or {}).values())
     native_verified = (
         merged_gates.get("G04_LIVE_AUTOCAD_DIMLINEAR_SMOKE", {}).get("status") == "PASS"
         and merged_gates.get("G05_NATIVE_AUTOCAD_AUDIT_AND_UTF8", {}).get("native_audit_status") in ("PASS", "PASS_0_0")
+        and not any(f.startswith(("G04:", "G05:", "G04_G05:")) for f in evidence_failures)
     )
     stale_warn = merged_gates.get("G09_CLAIM_LEVEL_MATRIX", {}).get("stale_primary_dwg_warning")
 
-    overall_pass = (
+    offline_executed_pass = (
         len(failed) == 0
         and len(invalid_status) == 0
+        and len(evidence_failures) == 0
+        and len(governance_violations) == 0
         and blocking_gaps == 0
         and bool(g01_09.get("overall_pass"))
         and bool(g10_13.get("overall_pass"))
         and extra_ok
         and src_not_failed
     )
-    full_complete_ok = (
-        overall_pass
+    overall_pass = (
+        offline_executed_pass
         and len(missing_required_gates) == 0
         and len(skipped) == 0
         and len(not_run) == 0
         and src_verified_pass
         and native_verified
+    )
+    full_complete_ok = (
+        overall_pass
         and open_gaps == 0
         and stale_warn is None
     )
-    if not overall_pass:
+    if not offline_executed_pass:
         verdict = "FAIL"
     elif full_complete_ok:
         verdict = "VERIFIED_COMPLETE"
@@ -1676,9 +1951,11 @@ def merge_gate_reports(
 
     return {
         "ruleset_status": "REVIEW_ONLY_CANDIDATE",
+        "governance": {**REQUIRED_REVIEW_GOVERNANCE, "NO_AUTO_MERGE": True},
         "run_id": run_id,
         "profile_id": g01_09.get("profile_id") or g10_13.get("profile_id"),
         "overall_pass": overall_pass,
+        "offline_executed_pass": offline_executed_pass,
         "summary_verdict": verdict,
         "status_buckets": {
             "verified_pass_gates": verified_pass,
@@ -1688,6 +1965,8 @@ def merge_gate_reports(
             "missing_required_gates": missing_required_gates,
             "source_immutability_verified": src_verified_pass,
             "native_verified": native_verified,
+            "evidence_failures": evidence_failures,
+            "governance_violations": governance_violations,
             "quarantined_open_gap_count": open_gaps,
             "gap_counts_by_class": dict(gap_counts_by_class or {}),
         },

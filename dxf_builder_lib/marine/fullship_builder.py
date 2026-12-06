@@ -15,11 +15,9 @@ import collections
 import fnmatch
 import json
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
-
-import ezdxf
 
 from .cad_production_gates import (
     DEFAULT_THK_COLORS,
@@ -389,7 +387,7 @@ def build_fullship_1to1(
             min_web_height_mm=float(gcfg.get("min_web_height_mm", 80.0)),
         )
         for ri, r in enumerate(runs):
-            cd_strips.append({"cfg": gcfg, "run": r, "suffix": f"" if len(runs) == 1 else f"_{ri+1}", "kind": "CD"})
+            cd_strips.append({"cfg": gcfg, "run": r, "suffix": "" if len(runs) == 1 else f"_{ri+1}", "kind": "CD"})
 
     sm_strips: list[dict[str, Any]] = []
     for scfg in fcfg.get("side_stringers") or []:
@@ -399,7 +397,7 @@ def build_fullship_1to1(
             min_width_mm=float(scfg.get("min_width_mm", 60.0)),
         )
         for ri, r in enumerate(runs):
-            sm_strips.append({"cfg": scfg, "run": r, "suffix": f"" if len(runs) == 1 else f"_{ri+1}", "kind": "SM"})
+            sm_strips.append({"cfg": scfg, "run": r, "suffix": "" if len(runs) == 1 else f"_{ri+1}", "kind": "SM"})
 
     all_strips = cd_strips + sm_strips
     strip_cursor_y = 2600.0

@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import ezdxf
 import pytest
 
+from dxf_builder_lib.marine import run_vessel_pipeline as rvp
 from dxf_builder_lib.marine.cad_production_gates import sha256_file
-from dxf_builder_lib.marine.run_vessel_pipeline import main as runner_main
+from dxf_builder_lib.marine.run_vessel_pipeline import _dxfout_immutable_checked, main as runner_main, render_fullship_zoom_pngs
+from dxf_builder_lib.marine.vessel_spec import load_and_validate_vessel_spec
 from .test_fullship_builder import _make_v2_spec_and_loft
 
 
@@ -60,9 +63,11 @@ def test_run_vessel_pipeline_cli_e2e_passes_g00a_to_g15_and_blocks_omitted_membe
     assert sha256_file(src_dxf) == sha_before
 
     unified = json.loads((out_dir / "G01_G15_UNIFIED_GATES_REPORT.json").read_text(encoding="utf-8"))
-    assert unified["overall_pass"] is True
+    assert unified["overall_pass"] is False
+    assert unified["offline_executed_pass"] is True
     assert unified["run_id"] == "TEST_RUN_E2E"
     assert unified["summary_verdict"] == "PARTIAL_WITH_OPEN_GAPS"
+    assert "G04_LIVE_AUTOCAD_DIMLINEAR_SMOKE" in unified["status_buckets"]["not_run_gates"]
     assert len(unified["gates"]) == 17
     g15_rep = unified["gates"]["G15_ARTIFACT_SET_COHERENCE"]
     assert g15_rep["coherence_verdict"] == "COHERENT"
@@ -99,3 +104,81 @@ def test_run_vessel_pipeline_cli_e2e_passes_g00a_to_g15_and_blocks_omitted_membe
             "--out-dir", str(src_dxf.parent),
             "--skip-autocad",
         ])
+
+    # SEC-07: lockfile cleaned after normal run and blocks concurrent/overlapping run on same out_dir
+    assert not (out_dir / ".pipeline_run.lock").exists()
+    (out_dir / ".pipeline_run.lock").write_text('{"run_id": "OTHER"}', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="PIPELINE_OUTPUT_DIR_LOCKED"):
+        runner_main([
+            "--spec", str(spec_path),
+            "--source-dxf", str(src_dxf),
+            "--out-dir", str(out_dir),
+            "--skip-autocad",
+        ])
+
+
+def test_sec01_sec02_sec05_int04_spec_and_zoom_confinement(tmp_path: Path) -> None:
+    spec, _ = _make_v2_spec_and_loft()
+    assert load_and_validate_vessel_spec(spec)["vessel_id"] == spec["vessel_id"]
+
+    # SEC-01: Zoom path traversal rejected in both spec validator and PNG renderer
+    bad_zoom = json.loads(json.dumps(spec))
+    bad_zoom["fullship_config"]["zoom_views"] = [{"name": "../escape.png", "title": "BAD", "stations": [0]}]
+    with pytest.raises(ValueError, match="UNSAFE_ZOOM_VIEW_NAME"):
+        load_and_validate_vessel_spec(bad_zoom)
+
+    dummy_dxf = tmp_path / "dummy.dxf"
+    ezdxf.new("AC1021").saveas(dummy_dxf)
+    with pytest.raises(ValueError, match="UNSAFE_ZOOM_VIEW_NAME"):
+        render_fullship_zoom_pngs(
+            dummy_dxf,
+            {"3A_FRAMES": [0.0, 0.0, 100.0, 100.0]},
+            tmp_path / "zooms",
+            views=[{"name": "sub/escape.png", "title": "BAD", "bbox": [0.0, 0.0, 100.0, 100.0]}],
+            run_id="R1",
+        )
+
+    # SEC-02: Forbidden governance escalation rejected
+    bad_gov = json.loads(json.dumps(spec))
+    bad_gov["governance"]["MARINE"] = "ADMITTED"
+    with pytest.raises(ValueError, match="GOVERNANCE_POLICY_VIOLATION"):
+        load_and_validate_vessel_spec(bad_gov)
+
+    # SEC-05: Profile path traversal rejected
+    bad_prof = json.loads(json.dumps(spec))
+    bad_prof["presentation_profile"]["profile_id"] = "../evil_profile"
+    with pytest.raises(ValueError, match="UNTRUSTED_PROFILE_PATH_FORBIDDEN"):
+        load_and_validate_vessel_spec(bad_prof)
+
+    # INT-04: Runtime v2 schema enforces regime required keys & bounds
+    bad_v2 = json.loads(json.dumps(spec))
+    del bad_v2["fullship_config"]["regimes"][0]["deck_plate_thk_mm"]
+    with pytest.raises(ValueError, match="missing required keys"):
+        load_and_validate_vessel_spec(bad_v2)
+
+
+def test_sec06_dxfout_immutable_checked_fails_closed_on_nonzero_rc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dwg = tmp_path / "cand.dwg"
+    dwg.write_bytes(b"AC1032")
+    out_dxf = tmp_path / "out.dxf"
+    fake_accore = tmp_path / "accoreconsole.exe"
+    fake_accore.write_bytes(b"MZ")
+
+    def _fake_fail(accore_exe, source_dwg, disposable_dwg, script_path, script_lines, output_dxf, ac_bin, ac_env):
+        output_dxf.write_bytes(b"PARTIAL")
+        receipt = {
+            "primary_dwg_sha256_before": "a" * 64,
+            "primary_dwg_sha256_after": "a" * 64,
+            "input_sha256": "a" * 64,
+            "input_sha256_after": "a" * 64,
+            "read_only_mask_used": False,
+            "input_immutable": True,
+            "input_mutation_status": "INPUT_IMMUTABLE_VERIFIED",
+            "output_sha256": "b" * 64,
+            "exit_code": 1,
+        }
+        return subprocess.CompletedProcess(args=["accore"], returncode=1, stdout="", stderr="err"), receipt, "err"
+
+    monkeypatch.setattr(rvp, "_run_accore_immutable_dwg", _fake_fail)
+    with pytest.raises(RuntimeError, match="handle sync failed"):
+        _dxfout_immutable_checked(dwg, out_dxf, accore_exe=fake_accore, scratch_dir=tmp_path / "scratch")

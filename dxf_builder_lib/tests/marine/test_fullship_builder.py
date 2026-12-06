@@ -268,7 +268,9 @@ def test_fullship_builder_passes_g01_g14_without_autocad(tmp_path: Path) -> None
     g14 = run_cross_zone_3d_consistency_gate(res["dxf_path"], res["source_map_path"], spec, loft)
     assert g14["status"] == "PASS", g14
     merged = merge_gate_reports(g01_09, g10_13, extra_gates={"G14_CROSS_ZONE_3D_CONSISTENCY": g14}, run_id="TEST_RUN_1")
-    assert merged["overall_pass"] is True, json.dumps(merged, indent=2)
+    assert merged["overall_pass"] is False, json.dumps(merged, indent=2)
+    assert merged["offline_executed_pass"] is True
+    assert merged["summary_verdict"] == "PARTIAL_WITH_OPEN_GAPS"
     assert g01_09["gates"]["G06_STRUCTURAL_CONTOUR_INTEGRITY"]["lwpolyline_role_counts"].get("UNCLASSIFIED", 0) == 0
     for gid in (
         "G10_TRUE_SCALE_AND_FABRICATION_COVERAGE",

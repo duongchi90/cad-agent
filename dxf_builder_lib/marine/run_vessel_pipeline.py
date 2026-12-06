@@ -14,8 +14,11 @@ Contains zero hardcoded vessel constants or host paths.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import json
+import os
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +29,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 from .cad_production_gates import (
     ACCORE_DEFAULT,
+    _receipt_native_execution_ok,
+    _run_accore_immutable_dwg,
     assert_no_source_path_alias,
     compute_geometry_fingerprint,
     load_profile,
@@ -44,9 +49,14 @@ from .engineering_gates import (
 )
 from .fullship_builder import build_fullship_1to1
 from .hull_loft import HullStationLoft
-from .pilot_harness import _dxfout_via_accore, check_dwg_lock_or_fail, sync_dwg_handles_from_dxfout
+from .pilot_harness import check_dwg_lock_or_fail, sync_dwg_handles_from_dxfout
 from .preflight_audit import PreflightRecord, run_preflight_audit
-from .vessel_spec import classify_spec_gaps, load_and_validate_vessel_spec
+from .vessel_spec import (
+    REQUIRED_REVIEW_GOVERNANCE,
+    classify_spec_gaps,
+    load_and_validate_vessel_spec,
+    validate_safe_zoom_view_name,
+)
 
 
 def _default_run_id() -> str:
@@ -79,6 +89,93 @@ def _entity_stats(ent: Any) -> dict[str, Any]:
             "fingerprint": compute_geometry_fingerprint(ent),
         }
     return {"dxftype": dt, "layer": str(ent.dxf.get("layer", "")), "note": f"Non-polyline entity ({dt})"}
+
+
+def _safe_zoom_png_path(out_dir: Path, raw_name: Any) -> Path:
+    """Resolve zoom PNG target strictly inside out_dir without traversal or symlink escape."""
+    name = validate_safe_zoom_view_name(raw_name)
+    out_root = out_dir.resolve()
+    raw_target = out_dir / name
+    if raw_target.is_symlink():
+        raise ValueError(f"UNSAFE_ZOOM_VIEW_NAME: symlink target {raw_target}")
+    resolved = raw_target.resolve()
+    if resolved.parent != out_root:
+        raise ValueError(f"UNSAFE_ZOOM_VIEW_NAME: resolved path {resolved} escaped {out_root}")
+    return resolved
+
+
+@contextlib.contextmanager
+def _acquire_output_dir_lock(out_dir: Path, run_id: str) -> Any:
+    """Exclusive lockfile preventing overlapping scheduled/manual runs on the same out_dir."""
+    lock_file = out_dir / ".pipeline_run.lock"
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    try:
+        fd = os.open(str(lock_file), flags)
+    except FileExistsError as exc:
+        raise RuntimeError(f"PIPELINE_OUTPUT_DIR_LOCKED: {lock_file} already held by another run") from exc
+    try:
+        payload = json.dumps({
+            "run_id": run_id,
+            "pid": os.getpid(),
+            "started_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        })
+        os.write(fd, payload.encode("utf-8"))
+        os.close(fd)
+        fd = -1
+        yield lock_file
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        lock_file.unlink(missing_ok=True)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text via sibling temporary file and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def _dxfout_immutable_checked(
+    dwg_path: Path,
+    out_dxf: Path,
+    *,
+    accore_exe: Path,
+    scratch_dir: Path,
+) -> dict[str, Any]:
+    """Fail-closed DXFOUT wrapper requiring exit_code==0, immutable DWG, and existing output DXF."""
+    if not accore_exe.exists():
+        raise RuntimeError(f"AutoCAD Core Console not found: {accore_exe}")
+    if not dwg_path.exists():
+        raise RuntimeError(f"Primary DWG not found for DXFOUT handle sync: {dwg_path}")
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    sync_dwg = scratch_dir / f"sync_{dwg_path.name}"
+    scr_path = scratch_dir / "handle_sync_dxfout.scr"
+    ac_env = os.environ.copy()
+    ac_bin = str(accore_exe.parent)
+    ac_env["PATH"] = ac_bin + os.pathsep + ac_env.get("PATH", "")
+    proc, receipt, out_txt = _run_accore_immutable_dwg(
+        accore_exe,
+        dwg_path,
+        sync_dwg,
+        scr_path,
+        ["_.DXFOUT", str(out_dxf), "16", "_.QUIT", "_Yes"],
+        out_dxf,
+        ac_bin,
+        ac_env,
+    )
+    if proc.returncode != 0 or not _receipt_native_execution_ok(receipt) or not out_dxf.exists():
+        raise RuntimeError(
+            f"AutoCAD _DXFOUT handle sync failed (rc={proc.returncode}, immutable={receipt.get('input_immutable')}, out_exists={out_dxf.exists()}): {out_txt[-400:]}"
+        )
+    return receipt
 
 
 def render_fullship_zoom_pngs(
@@ -240,7 +337,7 @@ def render_fullship_zoom_pngs(
                 draw.rectangle([px - 4.0, py - 2.0, px + tw + 4.0, py + th + 4.0], fill=(18, 22, 28), outline=(110, 130, 155))
                 draw.text((px, py), badge_txt, fill=(235, 240, 250), font=badge_font)
 
-        p_out = out_dir / str(vw["name"])
+        p_out = _safe_zoom_png_path(out_dir, vw["name"])
         img.save(p_out)
         rendered_entries.append({
             "name": p_out.name,
@@ -303,7 +400,8 @@ def _default_zone_zoom_views(spec: dict[str, Any], loft: HullStationLoft, zone_b
     custom_views = fcfg.get("zoom_views")
     if isinstance(custom_views, list) and custom_views:
         for cv in custom_views:
-            w = _window_for_stations(list(cv["stations"]), str(cv["title"]), str(cv["name"]))
+            safe_name = validate_safe_zoom_view_name(cv["name"])
+            w = _window_for_stations(list(cv["stations"]), str(cv["title"]), safe_name)
             if w is not None:
                 views.append(w)
     else:
@@ -570,7 +668,7 @@ def _run_post_lock_reveal(
         "",
         f"- Blind Candidate DXF SHA-256: `{lock['candidate_dxf_sha256']}` (locked before reveal: `True`)",
         f"- Immutable Source DXF SHA-256: `{lock['source_dxf_sha256']}` (`unchanged=True`)",
-        f"- Answer geometry copied into candidate DXF: `False`",
+        "- Answer geometry copied into candidate DXF: `False`",
         "",
         "| Candidate Part | Engineer Part (`handle`) | Candidate W x H (mm) | Engineer W x H (mm) | Delta (`dW, dH` mm) | Note |",
         "|---|---|---|---|---|---|",
@@ -635,6 +733,38 @@ def run_vessel_pipeline(
     )
     out_dir.mkdir(parents=True, exist_ok=True)
     active_run_id = run_id or _default_run_id()
+    with _acquire_output_dir_lock(out_dir, active_run_id):
+        return _run_vessel_pipeline_locked(
+            spec_path=spec_path,
+            source_dxf=source_dxf,
+            out_dir=out_dir,
+            active_run_id=active_run_id,
+            skip_autocad=skip_autocad,
+            run_post_lock_reveal=run_post_lock_reveal,
+            negative_oracle_dxf=negative_oracle_dxf,
+            negative_oracle_source_map=negative_oracle_source_map,
+            negative_oracle_registry=negative_oracle_registry,
+            negative_oracle_bom=negative_oracle_bom,
+            accore_exe=accore_exe,
+            render_zooms=render_zooms,
+        )
+
+
+def _run_vessel_pipeline_locked(
+    *,
+    spec_path: Path,
+    source_dxf: Path,
+    out_dir: Path,
+    active_run_id: str,
+    skip_autocad: bool,
+    run_post_lock_reveal: bool,
+    negative_oracle_dxf: Path | None,
+    negative_oracle_source_map: Path | None,
+    negative_oracle_registry: Path | None,
+    negative_oracle_bom: Path | None,
+    accore_exe: Path,
+    render_zooms: bool,
+) -> dict[str, Any]:
     sha_before = sha256_file(source_dxf)
 
     # Stage S1 spec load & gap taxonomy first (pure JSON check before heavy DXF load)
@@ -790,8 +920,7 @@ def run_vessel_pipeline(
         if save_receipt.get("audit_status") != "PASS_0_0" or not dwg_path.exists():
             raise RuntimeError(f"AutoCAD save/audit failed: {save_receipt}")
         rt_sync_dxf = out_dir / "native_receipt" / "handle_sync_dxfout.dxf"
-        if not _dxfout_via_accore(dwg_path, rt_sync_dxf, accore_exe=accore_exe):
-            raise RuntimeError("AutoCAD _DXFOUT handle sync failed")
+        _dxfout_immutable_checked(dwg_path, rt_sync_dxf, accore_exe=accore_exe, scratch_dir=out_dir / "native_receipt")
 
         smap_data = json.loads(smap_path.read_text(encoding="utf-8"))
         sync_dwg_handles_from_dxfout(rt_sync_dxf, smap_data)
@@ -805,6 +934,9 @@ def run_vessel_pipeline(
 
     cand_dxf_sha = sha256_file(dxf_path)
     cand_dwg_sha = sha256_file(dwg_path) if (dwg_path and dwg_path.exists()) else None
+    for gk, req_val in REQUIRED_REVIEW_GOVERNANCE.items():
+        if str(spec["governance"].get(gk, "")).strip().upper() != req_val:
+            raise ValueError(f"GOVERNANCE_POLICY_VIOLATION: spec.governance.{gk} must be {req_val!r}")
     lock_payload = {
         "run_id": active_run_id,
         "vessel_id": str(spec["vessel_id"]),
@@ -814,16 +946,16 @@ def run_vessel_pipeline(
         "answer_layers_opened": False,
         "lock_state": "BLIND_HASH_LOCKED",
         "governance": {
-            "release": str(spec["governance"]["OUTPUT"]),
+            "release": "REVIEW_ONLY",
             "summary": "PARTIAL_WITH_OPEN_GAPS",
-            "marine": str(spec["governance"]["MARINE"]),
-            "cnc": str(spec["governance"]["CNC"]),
-            "holdout": str(spec["governance"]["HOLDOUT"]),
+            "marine": "NOT_ADMITTED",
+            "cnc": "HOLD",
+            "holdout": "SEALED",
             "no_auto_merge": True,
         },
     }
     lock_path = out_dir / "FULLSHIP_BLIND_HASH_LOCK.json"
-    lock_path.write_text(json.dumps(lock_payload, indent=2), encoding="utf-8")
+    _atomic_write_text(lock_path, json.dumps(lock_payload, indent=2))
 
     g01_09 = run_universal_cad_gates(
         dxf_path=dxf_path,
@@ -860,11 +992,13 @@ def run_vessel_pipeline(
 
     zoom_pngs: list[Path] = []
     zoom_manifest_path: Path | None = None
+    zoom_view_hashes: dict[str, str] | None = None
     if render_zooms:
         views = _default_zone_zoom_views(spec, loft, build_res["zone_bboxes"])
         zoom_res = render_fullship_zoom_pngs(dxf_path, build_res["zone_bboxes"], out_dir / "zoom_pngs", views=views, run_id=active_run_id)
         zoom_pngs = zoom_res["paths"]
         zoom_manifest_path = zoom_res["manifest_path"]
+        zoom_view_hashes = {str(vw["name"]): str(vw["sha256"]) for vw in zoom_res["manifest"]["views"]}
 
     # Stage S5 (Optional post-lock reveal) — run BEFORE final G15 coherence lock
     delta_paths: tuple[Path, Path] | None = None
@@ -873,9 +1007,11 @@ def run_vessel_pipeline(
 
     # Stage S6 (Optional negative oracle check) — run BEFORE final G15 coherence lock
     oracle_path: Path | None = None
+    oracle_sha: str | None = None
     if negative_oracle_dxf is not None:
         if not negative_oracle_dxf.exists():
             raise FileNotFoundError(f"Negative oracle DXF not found: {negative_oracle_dxf}")
+        oracle_sha = sha256_file(negative_oracle_dxf)
         oracle_rep = run_engineering_gates(
             dxf_path=negative_oracle_dxf,
             source_map_path=negative_oracle_source_map,
@@ -892,9 +1028,9 @@ def run_vessel_pipeline(
         oracle_rep["source_dxf_path"] = str(source_dxf)
         oracle_rep["source_dxf_sha256"] = sha_before
         oracle_rep["oracle_dxf_path"] = str(negative_oracle_dxf)
-        oracle_rep["oracle_dxf_sha256"] = sha256_file(negative_oracle_dxf)
+        oracle_rep["oracle_dxf_sha256"] = oracle_sha
         oracle_path = out_dir / "NEGATIVE_ORACLE_CHECK.json"
-        oracle_path.write_text(json.dumps(oracle_rep, indent=2, ensure_ascii=False), encoding="utf-8")
+        _atomic_write_text(oracle_path, json.dumps(oracle_rep, indent=2, ensure_ascii=False))
 
     pre_handoff_targets = {
         "INTAKE_MANIFEST": out_dir / "INTAKE_MANIFEST.json",
@@ -948,7 +1084,7 @@ def run_vessel_pipeline(
         "gap_counts_by_class": spec["_meta"]["gap_counts_by_class"],
     }
     handoff_path = out_dir / "HANDOFF_SUMMARY.json"
-    handoff_path.write_text(json.dumps(handoff_summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    _atomic_write_text(handoff_path, json.dumps(handoff_summary, indent=2, ensure_ascii=False))
 
     coherence_targets = {
         **pre_handoff_targets,
@@ -959,7 +1095,7 @@ def run_vessel_pipeline(
         "HANDOFF_SUMMARY": sha256_file(handoff_path),
     }
 
-    # Stage S7 (Gate G15 runs LAST over the entire final handover artifact set + disk hashes)
+    # Stage S7 (Gate G15 runs LAST over the entire final handover artifact set + external disk hashes)
     g15 = run_artifact_coherence_gate(
         expected_run_id=active_run_id,
         artifact_paths=coherence_targets,
@@ -968,16 +1104,21 @@ def run_vessel_pipeline(
             "candidate_dxf_sha256": cand_dxf_sha,
             "audited_dwg_sha256": cand_dwg_sha,
             "spec_sha256": spec["_meta"]["spec_sha256"],
+            **({"oracle_dxf_sha256": oracle_sha} if oracle_sha else {}),
         },
         expected_paths={
             "dxf_path": dxf_path,
             "dwg_path": dwg_path,
             "source_dxf_path": source_dxf,
+            **({"oracle_dxf_path": negative_oracle_dxf} if negative_oracle_dxf is not None else {}),
         },
         expected_artifact_hashes=expected_art_hashes,
+        allowed_roots=[out_dir],
+        expected_view_hashes=zoom_view_hashes,
+        expected_source_hashes={str(source_dxf): sha_before},
     )
     g15_path = out_dir / "G15_ARTIFACT_SET_COHERENCE.json"
-    g15_path.write_text(json.dumps(g15, indent=2, ensure_ascii=False), encoding="utf-8")
+    _atomic_write_text(g15_path, json.dumps(g15, indent=2, ensure_ascii=False))
 
     extra_gates = {
         "G00A_INTAKE_AND_SOURCE_HASH": g00a,
@@ -991,9 +1132,10 @@ def run_vessel_pipeline(
         extra_gates=extra_gates,
         gap_counts_by_class=spec["_meta"]["gap_counts_by_class"],
         run_id=active_run_id,
+        governance=spec["governance"],
     )
     unified_path = out_dir / "G01_G15_UNIFIED_GATES_REPORT.json"
-    unified_path.write_text(json.dumps(unified, indent=2, ensure_ascii=False), encoding="utf-8")
+    _atomic_write_text(unified_path, json.dumps(unified, indent=2, ensure_ascii=False))
 
     sha_after = sha256_file(source_dxf)
     if sha_after != sha_before:
@@ -1006,6 +1148,7 @@ def run_vessel_pipeline(
         "dwg_path": str(dwg_path) if dwg_path else None,
         "unified_gates_path": str(unified_path),
         "overall_pass": unified["overall_pass"],
+        "offline_executed_pass": unified["offline_executed_pass"],
         "summary_verdict": unified["summary_verdict"],
         "pilot_pass": pilot_report.get("overall_pass", True),
         "verified_pass_gates": unified["status_buckets"]["verified_pass_gates"],
@@ -1048,7 +1191,9 @@ def main(argv: list[str] | None = None) -> int:
         render_zooms=not args.no_zooms,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
-    return 0 if res["overall_pass"] else 1
+    if res["overall_pass"] or (args.skip_autocad and res["offline_executed_pass"]):
+        return 0
+    return 1
 
 
 if __name__ == "__main__":

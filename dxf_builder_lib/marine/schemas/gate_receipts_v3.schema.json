@@ -13,7 +13,12 @@
           "type": "array",
           "items": {
             "type": "object",
-            "required": ["name", "path", "bytes", "sha256", "protection_status"]
+            "required": ["name", "path", "bytes", "sha256", "protection_status"],
+            "properties": {
+              "protection_status": {
+                "enum": ["BASELINE_HASH_CAPTURED_UNVERIFIED", "IMMUTABILITY_VERIFIED_POST_RUN"]
+              }
+            }
           }
         }
       }
