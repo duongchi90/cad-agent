@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import ezdxf
+import pytest
 
 from dxf_builder_lib.marine import (
     add_uniform_linear_dim,
@@ -12,9 +13,11 @@ from dxf_builder_lib.marine import (
     create_clean_cad_doc,
     merge_gate_reports,
     run_artifact_coherence_gate,
+    run_cross_zone_3d_consistency_gate,
     run_engineering_gates,
     run_universal_cad_gates,
 )
+from dxf_builder_lib.marine.engineering_gates import REQUIRED_G15_CORE_ROSTER
 
 
 def _build_clean_engineering_fixture(tmp_path: Path, profile_id: str = "GENERIC_MARINE_2D") -> dict[str, Path]:
@@ -266,7 +269,12 @@ def test_g15_catches_stale_artifact_run_id_mismatch(tmp_path: Path) -> None:
     assert rep_bad["coherence_verdict"] == "STALE_ARTIFACT_SET"
 
     b.write_text(json.dumps({"run_id": "RUN_NEW", "candidate_dxf_sha256": "abc"}), encoding="utf-8")
-    rep_ok = run_artifact_coherence_gate("RUN_NEW", {"a": a, "b": b}, {"candidate_dxf_sha256": "abc"})
+    rep_ok = run_artifact_coherence_gate(
+        "RUN_NEW",
+        {"a": a, "b": b},
+        {"candidate_dxf_sha256": "abc"},
+        required_artifacts=("a", "b"),
+    )
     assert rep_ok["status"] == "PASS"
     assert rep_ok["coherence_verdict"] == "COHERENT"
 
@@ -321,6 +329,7 @@ def test_g15_catches_stale_dxf_path_and_corrupted_zoom_png_hash(tmp_path: Path) 
         expected_hashes={"candidate_dxf_sha256": new_sha},
         expected_paths={"dxf_path": new_dxf},
         expected_view_hashes={"view1.png": png_sha},
+        required_artifacts=("ZOOM_MANIFEST",),
     )
     assert rep_ok["status"] == "PASS"
     assert rep_ok["checked_nested_files_count"] == 2
@@ -444,6 +453,7 @@ def test_g15_rejects_tampered_bom_content_and_run_id_only_artifact(tmp_path: Pat
         "RUN_1",
         {"BOM": bom_p, "HANDOFF_SUMMARY": hs_p},
         {"candidate_dxf_sha256": sha256_file(dxf_p), "source_dxf_sha256": sha256_file(src_p)},
+        required_artifacts=("BOM", "HANDOFF_SUMMARY"),
     )
     assert rep_ok["status"] == "PASS"
     assert rep_ok["artifact_sha256_map"]["BOM"] == bom_sha
@@ -496,6 +506,7 @@ def _build_full_gate_evidence_fixture() -> tuple[dict, dict, dict]:
             "source_dxf_sha256": "s" * 64,
             "dim_delta": 0,
             "distinct_from_audit_dxf": True,
+            "ordered_signed_bulge_verified": True,
         },
     }
     rec_g04 = {
@@ -516,6 +527,7 @@ def _build_full_gate_evidence_fixture() -> tuple[dict, dict, dict]:
             "source_dxf_sha256": "s" * 64,
             "dim_delta": 1,
             "distinct_from_audit_dxf": True,
+            "ordered_signed_bulge_verified": True,
         },
     }
     g01_09 = {
@@ -551,7 +563,14 @@ def _build_full_gate_evidence_fixture() -> tuple[dict, dict, dict]:
         "G00A_INTAKE_AND_SOURCE_HASH": {"status": "PASS", "hashed_source_count": 1, "missing_files": [], "source_hashes": {"src.dxf": "s" * 64}},
         "G00B_DESIGN_INVENTORY_COVERAGE": {"status": "PASS", "station_count": 2, "PRESENT_IN_DESIGN_MISSING_FROM_SPEC": [], "PRESENT_IN_SPEC_NOT_FOUND_IN_DESIGN": [], "AMBIGUOUS_SOURCE": [], "VALUE_MISMATCHES": [], "MISSING_REQUIRED_STATIONS": []},
         "G14_CROSS_ZONE_3D_CONSISTENCY": {"status": "PASS", "mismatch_count": 0, "checks_performed": 12},
-        "G15_ARTIFACT_SET_COHERENCE": {"status": "PASS", "coherence_verdict": "COHERENT", "stale_count": 0, "checked_artifacts": ["BOM"], "artifact_sha256_map": {"BOM": "d" * 64}},
+        "G15_ARTIFACT_SET_COHERENCE": {
+            "status": "PASS",
+            "coherence_verdict": "COHERENT",
+            "stale_count": 0,
+            "missing_required_artifacts": [],
+            "checked_artifacts": list(REQUIRED_G15_CORE_ROSTER),
+            "artifact_sha256_map": {k: "d" * 64 for k in REQUIRED_G15_CORE_ROSTER},
+        },
     }
     return g01_09, g10_13, extra_ok
 
@@ -677,3 +696,222 @@ def test_g15_blocks_untrusted_paths_and_self_authenticated_hashes(tmp_path: Path
     reasons_self = {it["reason"] for it in rep_self["stale_items"]}
     assert "UNPINNED_VIEW_HASH:view1.png" in reasons_self
     assert "UNPINNED_REFERENCED_SOURCE:files:cand.dxf" in reasons_self
+
+
+def test_g15_enforces_default_core_roster_and_rejects_out_of_root_or_symlink_before_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dxf_builder_lib.marine.cad_production_gates import sha256_file
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    unreadable_outside = outside_dir / "bad_outside.json"
+    unreadable_outside.write_text("{NOT VALID JSON — MUST NEVER BE READ!", encoding="utf-8")
+
+    cand = out_dir / "cand.dxf"
+    src = out_dir / "src.dxf"
+    cand.write_bytes(b"CAND")
+    src.write_bytes(b"SRC")
+    bom_p = out_dir / "BOM.json"
+    bom_p.write_text(json.dumps({"run_id": "R1"}), encoding="utf-8")
+    hs_p = out_dir / "HANDOFF_SUMMARY.json"
+    hs_p.write_text(json.dumps({"run_id": "R1", "artifact_sha256_map": {"BOM": sha256_file(bom_p)}}), encoding="utf-8")
+
+    # SEC-P1-5: omitting required_artifacts uses REQUIRED_G15_CORE_ROSTER fail-closed
+    rep_partial = run_artifact_coherence_gate(
+        "R1",
+        {"BOM": bom_p, "HANDOFF_SUMMARY": hs_p},
+        {"candidate_dxf_sha256": sha256_file(cand), "source_dxf_sha256": sha256_file(src)},
+        expected_artifact_hashes={"BOM": sha256_file(bom_p), "HANDOFF_SUMMARY": sha256_file(hs_p)},
+        allowed_roots=[out_dir],
+    )
+    assert rep_partial["status"] == "FAIL"
+    assert "INTAKE_MANIFEST" in rep_partial["missing_required_artifacts"]
+    assert any(it["reason"] == "MISSING_REQUIRED_ARTIFACT" for it in rep_partial["stale_items"])
+
+    # SEC-P1-5 in merge_gate_reports: incomplete G15 roster fails evidence validation
+    g01_09, g10_13, extra_ok = _build_full_gate_evidence_fixture()
+    extra_incomplete = json.loads(json.dumps(extra_ok))
+    extra_incomplete["G15_ARTIFACT_SET_COHERENCE"]["checked_artifacts"] = ["BOM"]
+    m_inc = merge_gate_reports(g01_09, g10_13, extra_gates=extra_incomplete, run_id="R_INC")
+    assert m_inc["overall_pass"] is False
+    assert "G15:coherence_evidence" in m_inc["status_buckets"]["evidence_failures"]
+
+    # SEC-P1-6: out-of-root and UNC artifact_paths rejected BEFORE .read_text()/.exists()
+    rep_untrusted = run_artifact_coherence_gate(
+        "R1",
+        {
+            "BOM": bom_p,
+            "OUTSIDE": unreadable_outside,
+            "UNC_EVIL": Path(r"\\attacker\share\BOM.json"),
+        },
+        {"candidate_dxf_sha256": sha256_file(cand)},
+        expected_artifact_hashes={"BOM": sha256_file(bom_p)},
+        allowed_roots=[out_dir],
+        required_artifacts=("BOM", "OUTSIDE", "UNC_EVIL"),
+    )
+    assert rep_untrusted["status"] == "FAIL"
+    reasons = {it["reason"] for it in rep_untrusted["stale_items"]}
+    assert "UNTRUSTED_ARTIFACT_PATH" in reasons
+    assert not any("JSON" in r for r in reasons)
+
+    # SEC-P1-6: caller pinning omits HANDOFF_SUMMARY hash -> UNPINNED_ARTIFACT_HASH
+    rep_unpinned = run_artifact_coherence_gate(
+        "R1",
+        {"BOM": bom_p, "HANDOFF_SUMMARY": hs_p},
+        {"candidate_dxf_sha256": sha256_file(cand)},
+        expected_artifact_hashes={"BOM": sha256_file(bom_p)},
+        allowed_roots=[out_dir],
+        required_artifacts=("BOM", "HANDOFF_SUMMARY"),
+    )
+    assert rep_unpinned["status"] == "FAIL"
+    assert any(it["reason"] == "UNPINNED_ARTIFACT_HASH" for it in rep_unpinned["stale_items"])
+
+    # SEC-P1-6: symlink inside out_dir rejected cleanly
+    real_sub = out_dir / "sub"
+    real_sub.mkdir()
+    real_sub.joinpath("nested.json").write_text('{"run_id": "R1"}', encoding="utf-8")
+    link_path = out_dir / "link_nested.json"
+    orig_is_symlink = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda self: True if self == real_sub else orig_is_symlink(self))
+    rep_sym = run_artifact_coherence_gate(
+        "R1",
+        {"BOM": real_sub / "nested.json"},
+        {"candidate_dxf_sha256": sha256_file(cand)},
+        expected_artifact_hashes={"BOM": sha256_file(real_sub / "nested.json")},
+        allowed_roots=[out_dir],
+        required_artifacts=("BOM",),
+    )
+    assert rep_sym["status"] == "FAIL"
+    assert any(it["reason"] == "UNTRUSTED_ARTIFACT_PATH" for it in rep_sym["stale_items"])
+    assert not link_path.exists()
+
+
+def test_g14_catches_sm_out_of_zone_run_count_length_width_and_profile_shape(tmp_path: Path) -> None:
+    from dxf_builder_lib.marine import build_fullship_1to1
+    from .test_fullship_builder import _make_v2_spec_and_loft
+
+    spec, loft = _make_v2_spec_and_loft()
+    res = build_fullship_1to1(spec, loft, out_dir=tmp_path, run_id="TEST_G14_SM")
+    assert run_cross_zone_3d_consistency_gate(res["dxf_path"], res["source_map_path"], spec, loft)["status"] == "PASS"
+
+    smap = json.loads(res["source_map_path"].read_text(encoding="utf-8"))
+    sm1_handle = next(r["handle"] for r in smap["suon_parts"] if r["part_code"] == "SM1")
+
+    def _run_mut(mutator) -> set[str]:
+        doc = ezdxf.readfile(res["dxf_path"])
+        ent = doc.entitydb.get(sm1_handle)
+        mutator(ent)
+        out_p = tmp_path / "mut.dxf"
+        doc.saveas(out_p)
+        rep = run_cross_zone_3d_consistency_gate(out_p, res["source_map_path"], spec, loft)
+        assert rep["status"] == "FAIL"
+        return {m["check"] for m in rep["mismatches"]}
+
+    # 1) Wrong overall longitudinal length
+    def _shorten(ent):
+        pts = list(ent.get_points("xyb"))
+        mx = max(p[0] for p in pts)
+        ent.set_points([(mx - 200.0 if abs(p[0] - mx) < 1e-6 else p[0], p[1], 0.0, 0.0, p[2]) for p in pts])
+    assert "3B_SM_LENGTH_MATCH_3A" in _run_mut(_shorten)
+
+    # 2) Wrong inner/web breadth (shift top/inner contour outward)
+    def _shift_web(ent):
+        pts = list(ent.get_points("xyb"))
+        my = max(p[1] for p in pts)
+        ent.set_points([(p[0], p[1] + 120.0 if abs(p[1] - my) < 1e-6 else p[1], 0.0, 0.0, p[2]) for p in pts])
+    assert {"3B_SM_BREADTH_MATCH_3A", "3B_SM_PROFILE_SHAPE_MATCH_3A"} <= _run_mut(_shift_web)
+
+    # 3) Mutated interior curved edge leaving overall length & bbox height intact -> profile shape mismatch
+    def _skew_interior(ent):
+        pts = list(ent.get_points("xyb"))
+        pts[2] = (pts[2][0], pts[2][1] - 150.0, pts[2][2])
+        ent.set_points([(p[0], p[1], 0.0, 0.0, p[2]) for p in pts])
+    assert "3B_SM_PROFILE_SHAPE_MATCH_3A" in _run_mut(_skew_interior)
+
+    # 4) Translated out of 3B_LONGITUDINAL zone
+    def _move_out_of_zone(ent):
+        pts = list(ent.get_points("xyb"))
+        ent.set_points([(p[0], p[1] - 40000.0, 0.0, 0.0, p[2]) for p in pts])
+    assert "3B_SM_OUT_OF_ZONE" in _run_mut(_move_out_of_zone)
+
+
+def test_audit_cnc_labels_and_arrows_passes_clean_and_catches_faults(tmp_path: Path) -> None:
+    from dxf_builder_lib.marine import build_fullship_1to1
+    from dxf_builder_lib.marine.engineering_gates import audit_cnc_labels_and_arrows
+    from .test_fullship_builder import _make_v2_spec_and_loft
+
+    spec, loft = _make_v2_spec_and_loft()
+    spec["plate_extraction"] = {"arrow_outside_contour": False}
+    spec["fullship_config"]["part_labeling"] = {
+        "enabled": True,
+        "shared_dn_label": "DN",
+        "dn_match_tol_mm": 0.5,
+        "preferred_height_mm": 50.0,
+        "min_height_mm": 18.0,
+        "strip_label_mode": "OUTSIDE_WITH_LEADER",
+        "station_separator": ".",
+        "single_sn_index_one": True,
+        "single_dn_index_one": True,
+        "girder_label_prefix": "SD ",
+        "orientation_arrow": {"enabled": True, "arm_len_mm": 50.0, "bulkhead_arm_len_mm": 80.0, "strip_arm_len_mm": 80.0, "min_arm_len_mm": 12.0, "gap_mm": 4.0, "color": 7},
+    }
+    res = build_fullship_1to1(spec, loft, out_dir=tmp_path, run_id="TEST_CNC_AUD")
+    out_audit = tmp_path / "CNC_AUDIT.json"
+    rep = audit_cnc_labels_and_arrows(res["dxf_path"], res["source_map_path"], spec, run_id="TEST_CNC_AUD", out_path=out_audit)
+    assert rep["status"] == "PASS", rep
+    assert rep["label_outside_leader_count"] >= 2
+    assert rep["label_interior_count"] >= 50
+    assert rep["arrow_verified_count"] == rep["fabrication_part_count"]
+    assert rep["sm_duplicate_curve_count"] == 0
+    assert len(rep["dn_unique_exceptions"]) == rep["dn_unique_count"]
+    req_arrow_keys = {"arrow_host_part", "arrow_tip_inside_host", "arrow_direction", "marking_face", "material_face", "print_scale_visibility", "source_locator"}
+    assert all(req_arrow_keys <= set(ar.keys()) for ar in rep["arrow_records"])
+    assert out_audit.exists()
+
+    # Spatial fallback still passes even if DXF handles were renumbered / cleared (e.g. post-AutoCAD DXFOUT)
+    smap_no_handles = json.loads(res["source_map_path"].read_text(encoding="utf-8"))
+    for r in smap_no_handles["suon_parts"]:
+        r["label_handle"] = ""
+        r["arrow_handle"] = ""
+        r["leader_handle"] = ""
+    smap_nh_p = tmp_path / "SMAP_NH.json"
+    smap_nh_p.write_text(json.dumps(smap_no_handles), encoding="utf-8")
+    rep_nh = audit_cnc_labels_and_arrows(res["dxf_path"], smap_nh_p, spec, run_id="TEST_NH")
+    assert rep_nh["status"] == "PASS", rep_nh
+
+    # Fault 1: Arrow moved outside contour -> FAIL
+    doc1 = ezdxf.readfile(res["dxf_path"])
+    smap = json.loads(res["source_map_path"].read_text(encoding="utf-8"))
+    rec_a = next(r for r in smap["suon_parts"] if r.get("arrow_handle"))
+    aent = doc1.entitydb.get(rec_a["arrow_handle"])
+    aent.set_points([(p[0], p[1] + 5000.0, 0.0, 0.0, 0.0) for p in aent.get_points("xy")])
+    f1_dxf = tmp_path / "f1_arrow.dxf"
+    doc1.saveas(f1_dxf)
+    assert audit_cnc_labels_and_arrows(f1_dxf, res["source_map_path"], spec)["arrow_failure_count"] >= 1
+
+    # Fault 2: Shared DN renamed to unique station label while identical -> FAIL
+    smap_f2 = json.loads(json.dumps(smap))
+    shared_dn = next(r for r in smap_f2["suon_parts"] if r.get("drawing_label") == "DN")
+    shared_dn["drawing_label"] = "99.DN1"
+    shared_dn["shape_group_id"] = "UNIQUE"
+    f2_smap = tmp_path / "f2_smap.json"
+    f2_smap.write_text(json.dumps(smap_f2), encoding="utf-8")
+    doc2 = ezdxf.readfile(res["dxf_path"])
+    doc2.entitydb.get(shared_dn["label_handle"]).dxf.text = "99.DN1"
+    f2_dxf = tmp_path / "f2_dn.dxf"
+    doc2.saveas(f2_dxf)
+    assert audit_cnc_labels_and_arrows(f2_dxf, f2_smap, spec)["dn_missed_identical_count"] >= 1
+
+    # Fault 3: Vertical CHUAN datum line cutting across a label box -> FAIL
+    doc3 = ezdxf.readfile(res["dxf_path"])
+    rec_t = next(r for r in smap["suon_parts"] if r.get("label_handle"))
+    tent = doc3.entitydb.get(rec_t["label_handle"])
+    tx = float(tent.dxf.align_point.x)
+    ty = float(tent.dxf.align_point.y)
+    doc3.modelspace().add_line((tx, ty - 500.0), (tx, ty + 500.0), dxfattribs={"layer": "CHUAN"})
+    f3_dxf = tmp_path / "f3_chuan.dxf"
+    doc3.saveas(f3_dxf)
+    assert audit_cnc_labels_and_arrows(f3_dxf, res["source_map_path"], spec)["label_chuan_hit_count"] >= 1

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import importlib.util
 import json
 import math
 import re
@@ -20,6 +21,7 @@ SCHEMA_VERSION_V2 = "2.0.0"
 SUPPORTED_SCHEMA_VERSIONS = (SCHEMA_VERSION_V1, SCHEMA_VERSION_V2)
 SCHEMA_PATH = Path(__file__).resolve().parent / "schemas" / "vessel_spec.v1.schema.json"
 SCHEMA_PATH_V2 = Path(__file__).resolve().parent / "schemas" / "vessel_spec.v2.schema.json"
+GATE_RECEIPTS_SCHEMA_PATH = Path(__file__).resolve().parent / "schemas" / "gate_receipts_v3.schema.json"
 
 VALID_SOURCES = (
     "ENGINEER_DRAWING",
@@ -39,6 +41,16 @@ REQUIRED_REVIEW_GOVERNANCE = {
 }
 SAFE_ZOOM_VIEW_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.png$")
 SAFE_PROFILE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+SAFE_VESSEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SAFE_DXF_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.dxf$", re.IGNORECASE)
+DEFAULT_SEALED_ANSWER_LAYERS = frozenset({
+    "0",
+    "ANH TRUNG",
+    "REF_ENG_GEOM",
+    "REF_ENG_TEXT",
+    "REF_ENG_DIM",
+    "REF_ENG_OVERLAY",
+})
 _WIN_RESERVED_STEMS = frozenset({
     "CON", "PRN", "AUX", "NUL",
     *(f"COM{i}" for i in range(1, 10)),
@@ -189,6 +201,214 @@ def validate_safe_zoom_view_name(raw_name: Any) -> str:
     return name
 
 
+def validate_safe_vessel_id(raw_id: Any) -> str:
+    """Validate single-segment safe vessel_id preventing path traversal and Windows reserved stems."""
+    if not isinstance(raw_id, str):
+        raise ValueError(f"UNSAFE_VESSEL_ID: {raw_id!r}")
+    vid = raw_id.strip()
+    if (
+        not vid
+        or vid != raw_id
+        or ".." in vid
+        or any(sep in vid for sep in ("/", "\\", ":"))
+        or any(ord(ch) < 32 for ch in vid)
+        or not SAFE_VESSEL_ID_RE.fullmatch(vid)
+    ):
+        raise ValueError(f"UNSAFE_VESSEL_ID: {raw_id!r}")
+    stem = vid.split(".", 1)[0].upper()
+    norm_stem = vid.replace(".", "_").split("_", 1)[0].upper()
+    if vid.upper() in _WIN_RESERVED_STEMS or stem in _WIN_RESERVED_STEMS or norm_stem in _WIN_RESERVED_STEMS:
+        raise ValueError(f"UNSAFE_VESSEL_ID: {raw_id!r}")
+    return vid
+
+
+def validate_safe_dxf_filename(raw_name: Any) -> str:
+    """Validate single-segment *.dxf output filename confined to out_dir."""
+    if not isinstance(raw_name, str):
+        raise ValueError(f"UNSAFE_DXF_FILENAME: {raw_name!r}")
+    name = raw_name.strip()
+    if (
+        not name
+        or name != raw_name
+        or ".." in name
+        or any(sep in name for sep in ("/", "\\", ":"))
+        or any(ord(ch) < 32 for ch in name)
+        or not SAFE_DXF_FILENAME_RE.fullmatch(name)
+    ):
+        raise ValueError(f"UNSAFE_DXF_FILENAME: {raw_name!r}")
+    stem = name.rsplit(".", 1)[0].split(".", 1)[0].upper()
+    if stem in _WIN_RESERVED_STEMS:
+        raise ValueError(f"UNSAFE_DXF_FILENAME: {raw_name!r}")
+    return name
+
+
+def get_forbidden_blind_layers(spec: dict[str, Any], prof: dict[str, Any] | None = None) -> set[str]:
+    """Return uppercase sealed answer/fabrication layer names blocked under BLIND_BENCHMARK."""
+    layers = {s.upper() for s in DEFAULT_SEALED_ANSWER_LAYERS}
+    if isinstance(prof, dict):
+        for ly in prof.get("closed_fabrication_contour_layers") or ():
+            s = str(ly).strip().upper()
+            if s:
+                layers.add(s)
+    exec_cfg = spec.get("execution_mode_config") or {}
+    if isinstance(exec_cfg, dict):
+        for ly in exec_cfg.get("sealed_answer_layers") or ():
+            s = str(ly).strip().upper()
+            if s:
+                layers.add(s)
+    return layers
+
+
+def _matches_json_type(val: Any, expected: str) -> bool:
+    if expected == "object":
+        return isinstance(val, dict)
+    if expected == "array":
+        return isinstance(val, list)
+    if expected == "string":
+        return isinstance(val, str)
+    if expected == "boolean":
+        return isinstance(val, bool)
+    if expected == "integer":
+        return isinstance(val, int) and not isinstance(val, bool)
+    if expected == "number":
+        return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+    if expected == "null":
+        return val is None
+    return True
+
+
+def validate_against_json_schema(
+    instance: Any,
+    schema: dict[str, Any],
+    *,
+    def_name: str | None = None,
+) -> list[str]:
+    """Validate instance against a Draft 2020-12 schema dict (root composition + $defs)."""
+    defs = schema.get("$defs") or {}
+    if def_name is not None:
+        if def_name not in defs:
+            raise ValueError(f"Schema definition {def_name!r} not found in $defs")
+        entry_schema: dict[str, Any] = {"$defs": defs, **defs[def_name]}
+    else:
+        entry_schema = schema
+
+    errors: list[str] = []
+
+    def _walk(val: Any, sub: dict[str, Any], path: str) -> None:
+        if "$ref" in sub:
+            ref = str(sub["$ref"])
+            if not ref.startswith("#/$defs/"):
+                errors.append(f"{path}: unsupported $ref {ref!r}")
+                return
+            rkey = ref[len("#/$defs/") :]
+            if rkey not in defs:
+                errors.append(f"{path}: missing $defs target {rkey!r}")
+                return
+            _walk(val, defs[rkey], path)
+
+        if "const" in sub and val != sub["const"]:
+            errors.append(f"{path}: expected const {sub['const']!r}, got {val!r}")
+
+        if "enum" in sub and val not in sub["enum"]:
+            errors.append(f"{path}: value {val!r} not in enum {sub['enum']!r}")
+
+        if "type" in sub:
+            t_exp = sub["type"]
+            allowed_t = [t_exp] if isinstance(t_exp, str) else list(t_exp)
+            if not any(_matches_json_type(val, t) for t in allowed_t):
+                errors.append(f"{path}: expected type {t_exp!r}, got {type(val).__name__}")
+                return
+
+        if "not" in sub:
+            sub_errs = validate_against_json_schema(val, {"$defs": defs, **sub["not"]})
+            if not sub_errs:
+                errors.append(f"{path}: value matched forbidden 'not' subschema")
+
+        if "oneOf" in sub:
+            match_cnt = 0
+            for cand in sub["oneOf"]:
+                if not validate_against_json_schema(val, {"$defs": defs, **cand}):
+                    match_cnt += 1
+            if match_cnt != 1:
+                errors.append(f"{path}: expected exactly 1 oneOf match, matched {match_cnt}")
+
+        if "anyOf" in sub:
+            if not any(not validate_against_json_schema(val, {"$defs": defs, **cand}) for cand in sub["anyOf"]):
+                errors.append(f"{path}: value matched 0 anyOf subschemas")
+
+        if "allOf" in sub:
+            for cand in sub["allOf"]:
+                _walk(val, cand, path)
+
+        if isinstance(val, str):
+            if "minLength" in sub and len(val) < int(sub["minLength"]):
+                errors.append(f"{path}: string length {len(val)} < minLength {sub['minLength']}")
+            if "maxLength" in sub and len(val) > int(sub["maxLength"]):
+                errors.append(f"{path}: string length {len(val)} > maxLength {sub['maxLength']}")
+            if "pattern" in sub and re.search(str(sub["pattern"]), val) is None:
+                errors.append(f"{path}: string {val!r} does not match pattern {sub['pattern']!r}")
+
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            fv = float(val)
+            if "minimum" in sub and fv < float(sub["minimum"]):
+                errors.append(f"{path}: {val} < minimum {sub['minimum']}")
+            if "maximum" in sub and fv > float(sub["maximum"]):
+                errors.append(f"{path}: {val} > maximum {sub['maximum']}")
+            if "exclusiveMinimum" in sub and fv <= float(sub["exclusiveMinimum"]):
+                errors.append(f"{path}: {val} <= exclusiveMinimum {sub['exclusiveMinimum']}")
+
+        if isinstance(val, list):
+            if "minItems" in sub and len(val) < int(sub["minItems"]):
+                errors.append(f"{path}: array length {len(val)} < minItems {sub['minItems']}")
+            if "maxItems" in sub and len(val) > int(sub["maxItems"]):
+                errors.append(f"{path}: array length {len(val)} > maxItems {sub['maxItems']}")
+            if isinstance(sub.get("items"), dict):
+                item_schema = sub["items"]
+                for idx, it in enumerate(val):
+                    _walk(it, item_schema, f"{path}[{idx}]")
+
+        if isinstance(val, dict):
+            for rk in sub.get("required") or ():
+                if rk not in val:
+                    errors.append(f"{path}: missing required key {rk!r}")
+            props = sub.get("properties") or {}
+            addl = sub.get("additionalProperties", True)
+            for k, v in val.items():
+                kp = f"{path}.{k}"
+                if k in props and isinstance(props[k], dict):
+                    _walk(v, props[k], kp)
+                elif addl is False:
+                    errors.append(f"{path}: unexpected additional property {k!r}")
+                elif isinstance(addl, dict):
+                    _walk(v, addl, kp)
+
+    _walk(instance, entry_schema, "$")
+    if importlib.util.find_spec("jsonschema") is not None and not errors:
+        try:
+            import jsonschema  # type: ignore[import-not-found]
+            jsonschema.validate(instance=instance, schema=entry_schema)
+        except Exception as exc:
+            errors.append(f"jsonschema: {exc}")
+    return errors
+
+
+def validate_gate_receipt_schema(
+    payload: Any,
+    *,
+    def_name: str | None = None,
+    schema_path: Path = GATE_RECEIPTS_SCHEMA_PATH,
+) -> None:
+    """Enforce Draft 2020-12 root oneOf and $defs contract on G00A/G00B/G14/G15 gate receipts."""
+    schema_obj = json.loads(Path(schema_path).read_text(encoding="utf-8"))
+    root_errs = validate_against_json_schema(payload, schema_obj, def_name=None)
+    if root_errs:
+        raise ValueError(f"GATE_RECEIPT_SCHEMA_VIOLATION (root oneOf): {'; '.join(root_errs[:5])}")
+    if def_name is not None:
+        def_errs = validate_against_json_schema(payload, schema_obj, def_name=def_name)
+        if def_errs:
+            raise ValueError(f"GATE_RECEIPT_SCHEMA_VIOLATION ({def_name}): {'; '.join(def_errs[:5])}")
+
+
 def load_and_validate_vessel_spec(path_or_dict: Path | str | dict[str, Any]) -> dict[str, Any]:
     """Load and strictly validate a VESSEL_SPEC v1 payload, returning a normalized copy with `_meta.spec_sha256`."""
     if isinstance(path_or_dict, (str, Path)):
@@ -210,6 +430,8 @@ def load_and_validate_vessel_spec(path_or_dict: Path | str | dict[str, Any]) -> 
         raise ValueError(
             f"Unsupported VESSEL_SPEC schema_version {data.get('schema_version')!r}; expected one of {SUPPORTED_SCHEMA_VERSIONS!r}"
         )
+
+    validate_safe_vessel_id(data.get("vessel_id"))
 
     if data.get("schema_version") == SCHEMA_VERSION_V2:
         fcfg = data.get("fullship_config")
@@ -274,6 +496,36 @@ def load_and_validate_vessel_spec(path_or_dict: Path | str | dict[str, Any]) -> 
             ):
                 if pl_nk in pl_cfg and (not _is_num(pl_cfg[pl_nk]) or float(pl_cfg[pl_nk]) <= 0.0):
                     raise ValueError(f"VESSEL_SPEC v2 fullship_config.part_labeling.{pl_nk} must be finite > 0")
+            if "station_separator" in pl_cfg:
+                sep = pl_cfg["station_separator"]
+                if not isinstance(sep, str) or len(sep) > 4:
+                    raise ValueError("VESSEL_SPEC v2 fullship_config.part_labeling.station_separator must be str <= 4 chars")
+            for bkey in ("single_sn_index_one", "single_dn_index_one"):
+                if bkey in pl_cfg and not isinstance(pl_cfg[bkey], bool):
+                    raise ValueError(f"VESSEL_SPEC v2 fullship_config.part_labeling.{bkey} must be bool")
+            if "girder_label_prefix" in pl_cfg:
+                glp = pl_cfg["girder_label_prefix"]
+                if not isinstance(glp, str) or len(glp) > 16:
+                    raise ValueError("VESSEL_SPEC v2 fullship_config.part_labeling.girder_label_prefix must be str <= 16 chars")
+            if "strip_label_mode" in pl_cfg:
+                slm = pl_cfg["strip_label_mode"]
+                if slm not in ("INTERIOR", "OUTSIDE_WITH_LEADER"):
+                    raise ValueError(
+                        "VESSEL_SPEC v2 fullship_config.part_labeling.strip_label_mode must be 'INTERIOR' or 'OUTSIDE_WITH_LEADER'"
+                    )
+            if "orientation_arrow" in pl_cfg:
+                oa = pl_cfg["orientation_arrow"]
+                if not isinstance(oa, dict):
+                    raise ValueError("VESSEL_SPEC v2 fullship_config.part_labeling.orientation_arrow must be object")
+                if "enabled" in oa and not isinstance(oa["enabled"], bool):
+                    raise ValueError("VESSEL_SPEC v2 orientation_arrow.enabled must be bool")
+                for ak in ("arm_len_mm", "bulkhead_arm_len_mm", "strip_arm_len_mm", "min_arm_len_mm"):
+                    if ak in oa and (not _is_num(oa[ak]) or float(oa[ak]) <= 0.0):
+                        raise ValueError(f"VESSEL_SPEC v2 orientation_arrow.{ak} must be finite > 0")
+                if "gap_mm" in oa and (not _is_num(oa["gap_mm"]) or float(oa["gap_mm"]) < 0.0):
+                    raise ValueError("VESSEL_SPEC v2 orientation_arrow.gap_mm must be finite >= 0")
+                if "color" in oa and (not _is_int(oa["color"]) or not (1 <= int(oa["color"]) <= 255)):
+                    raise ValueError("VESSEL_SPEC v2 orientation_arrow.color must be int in 1..255")
         if "pilot_stations" in fcfg and (not isinstance(fcfg["pilot_stations"], list) or not all(_is_int(s) for s in fcfg["pilot_stations"])):
             raise ValueError("VESSEL_SPEC v2 fullship_config.pilot_stations must be an integer list")
         if "source_witness_layers" in fcfg and (not isinstance(fcfg["source_witness_layers"], list) or not all(isinstance(s, str) and s.strip() for s in fcfg["source_witness_layers"])):
@@ -334,7 +586,28 @@ def load_and_validate_vessel_spec(path_or_dict: Path | str | dict[str, Any]) -> 
     if not SAFE_PROFILE_ID_RE.fullmatch(pid_norm):
         raise ValueError(f"UNTRUSTED_PROFILE_PATH_FORBIDDEN: invalid profile_id {pp['profile_id']!r}")
     # Verify referenced bundled profile JSON exists (no arbitrary path traversal)
-    load_profile(pid_norm, allow_external_profile_path=False)
+    prof = load_profile(pid_norm, allow_external_profile_path=False)
+    exec_cfg = data.get("execution_mode_config")
+    if isinstance(exec_cfg, dict) and "sealed_answer_layers" in exec_cfg:
+        sal = exec_cfg["sealed_answer_layers"]
+        if not isinstance(sal, list) or not all(isinstance(s, str) and s.strip() for s in sal):
+            raise ValueError("VESSEL_SPEC execution_mode_config.sealed_answer_layers must be list of non-empty strings")
+    if data.get("schema_version") == SCHEMA_VERSION_V2 and isinstance(data.get("fullship_config"), dict):
+        fcfg2 = data["fullship_config"]
+        forb = get_forbidden_blind_layers(data, prof)
+        for wl in fcfg2.get("source_witness_layers") or ():
+            if str(wl).strip().upper() in forb:
+                raise ValueError(
+                    f"BLIND_ANSWER_LAYER_POLICY_VIOLATION: source_witness_layers cannot reference sealed layer {wl!r}"
+                )
+        em_chk = str((exec_cfg or {}).get("execution_mode", "BLIND_BENCHMARK")).strip().upper()
+        ap_chk = str((exec_cfg or {}).get("answer_layer_policy", "LOCKED_UNTIL_HASH")).strip().upper()
+        if em_chk == "BLIND_BENCHMARK" or ap_chk == "LOCKED_UNTIL_HASH":
+            for tl in fcfg2.get("inventory_text_layers") or ():
+                if str(tl).strip().upper() in forb:
+                    raise ValueError(
+                        f"BLIND_ANSWER_LAYER_POLICY_VIOLATION: inventory_text_layers cannot reference sealed layer {tl!r}"
+                    )
 
     bindings = data["source_binding"]
     if not isinstance(bindings, list) or len(bindings) == 0:
@@ -399,6 +672,12 @@ def load_and_validate_vessel_spec(path_or_dict: Path | str | dict[str, Any]) -> 
             gcls = str(gr["gap_class"]).strip().upper()
             if gcls not in VALID_GAP_CLASSES:
                 raise ValueError(f"gap_registry[{idx}] invalid gap_class={gcls!r}")
+
+    schema_file = SCHEMA_PATH_V2 if data.get("schema_version") == SCHEMA_VERSION_V2 else SCHEMA_PATH
+    schema_obj = json.loads(schema_file.read_text(encoding="utf-8"))
+    schema_errs = validate_against_json_schema(data, schema_obj)
+    if schema_errs:
+        raise ValueError(f"VESSEL_SPEC_SCHEMA_VIOLATION ({schema_file.name}): {'; '.join(schema_errs[:5])}")
 
     gap_buckets = classify_spec_gaps(data)
     spec_sha = compute_spec_sha256(data)

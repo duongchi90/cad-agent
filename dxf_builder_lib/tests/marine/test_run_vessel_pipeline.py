@@ -24,6 +24,7 @@ def test_run_vessel_pipeline_cli_e2e_passes_g00a_to_g15_and_blocks_omitted_membe
     spec["fullship_config"]["cl_x"] = cl_x
     spec["fullship_config"]["x_window"] = [142000.0, 158000.0]
     spec["fullship_config"]["pilot_stations"] = [0, 4, 7, 11]
+    spec["fullship_config"]["pilot_stations"] = [0, 4, 7, 11]
     spec["fullship_config"]["zoom_views"] = [
         {"name": "3A_STERN_FR0_14.png", "title": "3A STERN", "stations": [0, 1, 2]},
         {"name": "3A_ENGINE_FR15_27.png", "title": "3A ER", "stations": [3, 4, 5]},
@@ -208,3 +209,75 @@ def test_sec06_dxfout_immutable_checked_fails_closed_on_nonzero_rc(tmp_path: Pat
     monkeypatch.setattr(rvp, "_run_accore_immutable_dwg", _fake_fail)
     with pytest.raises(RuntimeError, match="handle sync failed"):
         _dxfout_immutable_checked(dwg, out_dxf, accore_exe=fake_accore, scratch_dir=tmp_path / "scratch")
+
+
+def test_sec_p1_7_overlapping_parent_child_locks_and_int_p1_schema_honest_level_a(tmp_path: Path) -> None:
+    from dxf_builder_lib.marine.vessel_spec import validate_gate_receipt_schema
+
+    parent_dir = tmp_path / "parent_out"
+    child_dir = parent_dir / "child_out"
+    parent_dir.mkdir(parents=True, exist_ok=True)
+    child_dir.mkdir(parents=True, exist_ok=True)
+
+    # Parent lock blocks child run; child lock blocks parent run
+    with rvp._acquire_output_dir_lock(parent_dir, "R_PARENT"):
+        with pytest.raises(RuntimeError, match="PIPELINE_OUTPUT_DIR_LOCKED"):
+            with rvp._acquire_output_dir_lock(child_dir, "R_CHILD"):
+                pass
+
+    with rvp._acquire_output_dir_lock(child_dir, "R_CHILD"):
+        with pytest.raises(RuntimeError, match="PIPELINE_OUTPUT_DIR_LOCKED"):
+            with rvp._acquire_output_dir_lock(parent_dir, "R_PARENT"):
+                pass
+
+    # INT-P1-1: gate_receipts_v3 root oneOf composition rejects empty/garbage objects
+    for bad_payload in ({}, {"garbage": 1}):
+        with pytest.raises(ValueError, match="GATE_RECEIPT_SCHEMA_VIOLATION"):
+            validate_gate_receipt_schema(bad_payload, def_name=None)
+
+    # INT-P1-1 & INT-P1-3 on real pipeline run with --skip-autocad
+    spec, loft = _make_v2_spec_and_loft()
+    src_doc = ezdxf.new("AC1021")
+    src_doc.layers.add("DOTHI", color=8)
+    cl_x = 150000.0
+    spec["fullship_config"]["cl_x"] = cl_x
+    spec["fullship_config"]["x_window"] = [142000.0, 158000.0]
+    spec["fullship_config"]["pilot_stations"] = [0, 4, 7, 11]
+    for st_idx, sec in loft.sections.items():
+        src_doc.modelspace().add_lwpolyline([(cl_x + x, y) for x, y in sec.pts], close=False, dxfattribs={"layer": f"FR_{st_idx}"})
+    for txt in ("cd0 offset 0", "cd1 offset 775", "cd2 offset 1550", "sm1-1250", "sm2-2100"):
+        src_doc.modelspace().add_text(txt, dxfattribs={"layer": "DOTHI", "height": 50.0, "insert": (cl_x, 0.0)})
+    src_dxf = tmp_path / "src.dxf"
+    src_doc.saveas(src_dxf)
+    spec_path = tmp_path / "SPEC.json"
+    spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+    out_dir = tmp_path / "pipe_int"
+
+    rc = runner_main([
+        "--spec", str(spec_path),
+        "--source-dxf", str(src_dxf),
+        "--out-dir", str(out_dir),
+        "--run-id", "TEST_INT_P1",
+        "--skip-autocad",
+        "--run-post-lock-reveal",
+    ])
+    assert rc == 0
+
+    schema_rec = json.loads((out_dir / "SCHEMA_VALIDATION_RECEIPT.json").read_text(encoding="utf-8"))
+    assert schema_rec["all_valid"] is True
+    assert schema_rec["root_oneof_enforced"] is True
+    assert {c["schema_def"] for c in schema_rec["receipt_checks"] if c["valid"]} == {
+        "G00A_INTAKE_AND_SOURCE_HASH",
+        "G00B_DESIGN_INVENTORY_COVERAGE",
+        "G14_CROSS_ZONE_3D_CONSISTENCY",
+        "G15_ARTIFACT_SET_COHERENCE",
+    }
+
+    hs = json.loads((out_dir / "HANDOFF_SUMMARY.json").read_text(encoding="utf-8"))
+    assert hs["release_levels"]["LEVEL_A_REVIEW_CANDIDATE"] == "OFFLINE_PARTIAL_NATIVE_NOT_RUN"
+    assert "ENGINEERING_GATES_PRE_NATIVE" in hs["artifact_sha256_map"]
+    assert "PILOT_STAGE_REPORT" in hs["artifact_sha256_map"]
+    unified = json.loads((out_dir / "G01_G15_UNIFIED_GATES_REPORT.json").read_text(encoding="utf-8"))
+    assert unified["gates"]["G04_LIVE_AUTOCAD_DIMLINEAR_SMOKE"]["status"] == "NOT RUN"
+    g15_checked = set(unified["gates"]["G15_ARTIFACT_SET_COHERENCE"]["checked_artifacts"])
+    assert {"ENGINEERING_GATES_PRE_NATIVE", "PILOT_STAGE_REPORT"} <= g15_checked

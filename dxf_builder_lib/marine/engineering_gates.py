@@ -27,6 +27,7 @@ from .cad_production_gates import (
     _classify_lwpolyline_role,
     _extract_source_records,
     _receipt_native_execution_ok,
+    compute_geometry_fingerprint,
     load_profile,
     sample_lwpolyline_bulge_safe,
     sha256_file,
@@ -48,6 +49,55 @@ def _clean_ring_points(pts: Sequence[tuple[float, float]], tol: float = 1e-5) ->
     if len(out) >= 2 and math.hypot(out[-1][0] - out[0][0], out[-1][1] - out[0][1]) <= tol:
         out.pop()
     return out
+
+
+def resample_contour_y_slices(
+    poly: Sequence[tuple[float, float]],
+    n_slices: int = 21,
+) -> tuple[float, float, list[tuple[float, float]]]:
+    """Return translation-invariant `(w_mm, h_mm, [(y_lo-y0, y_hi-y0), ...])` sampled across interior X."""
+    ring = _clean_ring_points(poly, tol=1e-4)
+    if len(ring) < 3:
+        return (0.0, 0.0, [(0.0, 0.0)] * max(1, int(n_slices)))
+    xs = [p[0] for p in ring]
+    ys = [p[1] for p in ring]
+    x0, x1 = min(xs), max(xs)
+    y0, y1 = min(ys), max(ys)
+    w_mm = max(0.0, x1 - x0)
+    h_mm = max(0.0, y1 - y0)
+    ns = max(2, int(n_slices))
+    if w_mm <= 1e-6:
+        return (w_mm, h_mm, [(0.0, h_mm)] * ns)
+    edges = [(ring[i], ring[(i + 1) % len(ring)]) for i in range(len(ring))]
+    slices: list[tuple[float, float]] = []
+    for k in range(ns):
+        fx = 0.01 + 0.98 * (k / (ns - 1))
+        xq = x0 + fx * w_mm
+        hits: list[float] = []
+        for (ax, ay), (bx, by) in edges:
+            if (ax <= xq < bx) or (bx <= xq < ax):
+                t = (xq - ax) / (bx - ax)
+                hits.append(ay + t * (by - ay))
+        if hits:
+            slices.append((min(hits) - y0, max(hits) - y0))
+        else:
+            slices.append((0.0, h_mm))
+    return (w_mm, h_mm, slices)
+
+
+def contour_y_slices_max_diff(
+    prof_a: tuple[float, float, Sequence[tuple[float, float]]],
+    prof_b: tuple[float, float, Sequence[tuple[float, float]]],
+) -> float:
+    """Return worst-case dimension and vertical-slice deviation in mm between two contours."""
+    wa, ha, sa = prof_a
+    wb, hb, sb = prof_b
+    md = max(abs(wa - wb), abs(ha - hb))
+    for (alo, ahi), (blo, bhi) in zip(sa, sb):
+        d = max(abs(alo - blo), abs(ahi - bhi))
+        if d > md:
+            md = d
+    return float(md)
 
 
 def polygon_signed_area(pts: Sequence[tuple[float, float]]) -> float:
@@ -1200,8 +1250,26 @@ def run_cross_zone_3d_consistency_gate(
 
     # 1) 3A DN bay interruptions match 3B CD girder X coordinates & Z elevations
     dx3b = 0.0
-    if "3B_LONGITUDINAL" in zone_bboxes:
-        dx3b = float(zone_bboxes["3B_LONGITUDINAL"][0])
+    zb_3b: tuple[float, float, float, float] | None = None
+    if "3B_LONGITUDINAL" in zone_bboxes and len(zone_bboxes["3B_LONGITUDINAL"]) >= 4:
+        raw_zb = zone_bboxes["3B_LONGITUDINAL"]
+        dx3b = float(raw_zb[0])
+        zb_3b = (float(raw_zb[0]), float(raw_zb[1]), float(raw_zb[2]), float(raw_zb[3]))
+
+    def _vertical_slice_span_at_x(poly_pts: Sequence[tuple[float, float]], x_target: float) -> tuple[float, float] | None:
+        ys: list[float] = []
+        n = len(poly_pts)
+        for i in range(n):
+            a = poly_pts[i]
+            b = poly_pts[(i + 1) % n]
+            if (a[0] <= x_target <= b[0] or b[0] <= x_target <= a[0]) and abs(b[0] - a[0]) > 1e-9:
+                t = (x_target - a[0]) / (b[0] - a[0])
+                if -1e-6 <= t <= 1.0 + 1e-6:
+                    ys.append(a[1] + max(0.0, min(1.0, t)) * (b[1] - a[1]))
+            elif abs(a[0] - x_target) <= 1e-3:
+                ys.append(a[1])
+        return (min(ys), max(ys)) if len(ys) >= 2 else None
+
     regimes_cfg = list(fcfg.get("regimes") or [])
 
     def _regime_girder_xs(st_idx: int) -> list[float] | None:
@@ -1261,8 +1329,19 @@ def run_cross_zone_3d_consistency_gate(
             if ri < len(src_cd_runs):
                 srun = src_cd_runs[ri]
                 src_poly = srun["polygon"]
+                cx0, cy0 = min(p[0] for p in spts), min(p[1] for p in spts)
+                cx1, cy1 = max(p[0] for p in spts), max(p[1] for p in spts)
+                if zb_3b is not None:
+                    checks_performed += 1
+                    if cx0 < zb_3b[0] - tol_mm or cy0 < zb_3b[1] - tol_mm or cx1 > zb_3b[2] + tol_mm or cy1 > zb_3b[3] + tol_mm:
+                        mismatches.append({
+                            "check": "3B_CD_OUT_OF_ZONE",
+                            "code": strip_rec["part_code"],
+                            "bbox": [round(cx0, 2), round(cy0, 2), round(cx1, 2), round(cy1, 2)],
+                            "zone_bbox": [round(v, 2) for v in zb_3b],
+                        })
                 checks_performed += 1
-                cand_len = max(p[0] for p in spts) - min(p[0] for p in spts)
+                cand_len = cx1 - cx0
                 if abs(cand_len - float(srun["length_mm"])) > tol_mm:
                     mismatches.append({
                         "check": "3B_CD_LENGTH_MATCH_3A",
@@ -1270,7 +1349,7 @@ def run_cross_zone_3d_consistency_gate(
                         "cand_mm": round(cand_len, 2),
                         "src_mm": round(float(srun["length_mm"]), 2),
                     })
-                cand_env_h = max(p[1] for p in spts) - min(p[1] for p in spts)
+                cand_env_h = cy1 - cy0
                 src_env_h = max(p[1] for p in src_poly) - min(p[1] for p in src_poly)
                 checks_performed += 1
                 if abs(cand_env_h - src_env_h) > tol_mm:
@@ -1297,44 +1376,123 @@ def run_cross_zone_3d_consistency_gate(
                             })
                             break
 
-    # 2) 3B SM stringer outer breadth vs 3A hull X(z) and split height consistency
+    # 2) 3B SM stringer zone placement, run count, length, web width & normalized profile shape vs loft
     for scfg in fcfg.get("side_stringers") or []:
         scode = str(scfg["code"])
         zt = float(scfg["z_mm"])
-        matching = [r for c, r in by_code.items() if c == scode or c.startswith(f"{scode}_")]
+        matching = sorted(
+            [r for c, r in by_code.items() if c == scode or c.startswith(f"{scode}_")],
+            key=lambda r: str(r["part_code"]),
+        )
         if not matching:
             mismatches.append({"check": "3B_SM_PRESENT", "code": scode, "z_mm": zt})
             continue
-        for sr in matching:
+        src_runs = loft.slice_side_stringer(
+            z_target=zt,
+            web_width_mm=float(scfg.get("web_width_mm", 180.0)),
+            min_width_mm=float(scfg.get("min_width_mm", 60.0)),
+        )
+        checks_performed += 1
+        if len(matching) != len(src_runs):
+            mismatches.append({"check": "3B_SM_RUN_COUNT", "code": scode, "cand": len(matching), "src": len(src_runs)})
+        for ri, sr in enumerate(matching):
             ent = msp.entitydb.get(sr["handle"])
-            if ent is None:
+            pts, _ = sample_lwpolyline_bulge_safe(ent) if ent is not None else ([], [])
+            if len(pts) < 4:
                 continue
-            pts, _ = sample_lwpolyline_bulge_safe(ent)
-            if not pts:
-                continue
-            bx0 = min(p[0] for p in pts)
-            by0 = min(p[1] for p in pts)
-            half_len = len(pts) // 2
-            top_pts = pts[half_len:]
-            st_lo = round((bx0 - dx3b) / pitch_mm)  # approximate local shift verified directly via interp below
-            # Compare local max breadth in 3B directly against source loft max breadth at zt
-            cand_max_b = max(p[1] for p in pts) - by0
-            src_runs = loft.slice_side_stringer(
-                z_target=zt,
-                web_width_mm=float(scfg.get("web_width_mm", 180.0)),
-                min_width_mm=float(scfg.get("min_width_mm", 60.0)),
-            )
-            if src_runs:
+            bx0, by0 = min(p[0] for p in pts), min(p[1] for p in pts)
+            bx1, by1 = max(p[0] for p in pts), max(p[1] for p in pts)
+            if zb_3b is not None:
                 checks_performed += 1
-                src_max_b = max(p[1] for r in src_runs for p in r["polygon"]) - min(p[1] for r in src_runs for p in r["polygon"])
-                if abs(cand_max_b - src_max_b) > tol_mm:
+                if bx0 < zb_3b[0] - tol_mm or by0 < zb_3b[1] - tol_mm or bx1 > zb_3b[2] + tol_mm or by1 > zb_3b[3] + tol_mm:
                     mismatches.append({
-                        "check": "3B_SM_BREADTH_MATCH_3A",
+                        "check": "3B_SM_OUT_OF_ZONE",
                         "code": sr["part_code"],
-                        "cand_mm": round(cand_max_b, 2),
-                        "src_mm": round(src_max_b, 2),
+                        "bbox": [round(bx0, 2), round(by0, 2), round(bx1, 2), round(by1, 2)],
+                        "zone_bbox": [round(v, 2) for v in zb_3b],
                     })
-            _ = (top_pts, st_lo)
+            if ri >= len(src_runs):
+                continue
+            srun = src_runs[ri]
+            src_poly = srun["polygon"]
+            sx0 = min(p[0] for p in src_poly)
+            sy0 = min(p[1] for p in src_poly)
+            sy1 = max(p[1] for p in src_poly)
+            cand_len = bx1 - bx0
+            checks_performed += 1
+            if abs(cand_len - float(srun["length_mm"])) > tol_mm:
+                mismatches.append({
+                    "check": "3B_SM_LENGTH_MATCH_3A",
+                    "code": sr["part_code"],
+                    "cand_mm": round(cand_len, 2),
+                    "src_mm": round(float(srun["length_mm"]), 2),
+                })
+            cand_max_b = by1 - by0
+            src_max_b = sy1 - sy0
+            checks_performed += 1
+            if abs(cand_max_b - src_max_b) > tol_mm:
+                mismatches.append({
+                    "check": "3B_SM_BREADTH_MATCH_3A",
+                    "code": sr["part_code"],
+                    "cand_mm": round(cand_max_b, 2),
+                    "src_mm": round(src_max_b, 2),
+                })
+            st_lo = round((bx0 - dx3b) / pitch_mm)
+            if len(pts) == len(src_poly):
+                n_half = len(pts) // 2
+                sample_ks = sorted({0, n_half // 4, n_half // 2, (3 * n_half) // 4, max(0, n_half - 1)})
+                for sk in sample_ks:
+                    cand_w = pts[-1 - sk][1] - pts[sk][1]
+                    src_w = src_poly[-1 - sk][1] - src_poly[sk][1]
+                    checks_performed += 1
+                    if abs(cand_w - src_w) > tol_mm:
+                        mismatches.append({
+                            "check": "3B_SM_WEB_WIDTH_MATCH_3A",
+                            "code": sr["part_code"],
+                            "station_sample_idx": sk,
+                            "cand_web_w_mm": round(cand_w, 2),
+                            "src_web_w_mm": round(src_w, 2),
+                        })
+                        break
+                    c_in_rel = (pts[sk][0] - bx0, pts[sk][1] - by0)
+                    s_in_rel = (src_poly[sk][0] - sx0, src_poly[sk][1] - sy0)
+                    c_out_rel = (pts[-1 - sk][0] - bx0, pts[-1 - sk][1] - by0)
+                    s_out_rel = (src_poly[-1 - sk][0] - sx0, src_poly[-1 - sk][1] - sy0)
+                    checks_performed += 1
+                    if (
+                        abs(c_in_rel[0] - s_in_rel[0]) > tol_mm
+                        or abs(c_in_rel[1] - s_in_rel[1]) > tol_mm
+                        or abs(c_out_rel[0] - s_out_rel[0]) > tol_mm
+                        or abs(c_out_rel[1] - s_out_rel[1]) > tol_mm
+                    ):
+                        mismatches.append({
+                            "check": "3B_SM_PROFILE_SHAPE_MATCH_3A",
+                            "code": sr["part_code"],
+                            "station_sample_idx": sk,
+                            "cand_rel": [round(c_in_rel[1], 2), round(c_out_rel[1], 2)],
+                            "src_rel": [round(s_in_rel[1], 2), round(s_out_rel[1], 2)],
+                        })
+                        break
+            else:
+                src_half = max(1, len(src_poly) // 2)
+                sample_ks = sorted({0, src_half // 4, src_half // 2, (3 * src_half) // 4, max(0, src_half - 1)})
+                rel_pts = [(p[0] - bx0, p[1] - by0) for p in pts]
+                rel_src = [(p[0] - sx0, p[1] - sy0) for p in src_poly]
+                for sk in sample_ks:
+                    xr = rel_src[sk][0]
+                    c_span = _vertical_slice_span_at_x(rel_pts, xr)
+                    s_span = _vertical_slice_span_at_x(rel_src, xr)
+                    checks_performed += 1
+                    if c_span is None or s_span is None or abs(c_span[0] - s_span[0]) > tol_mm or abs(c_span[1] - s_span[1]) > tol_mm:
+                        mismatches.append({
+                            "check": "3B_SM_PROFILE_SHAPE_MATCH_3A",
+                            "code": sr["part_code"],
+                            "station_sample_x_rel": round(xr, 2),
+                            "cand_span": [round(v, 2) for v in c_span] if c_span else None,
+                            "src_span": [round(v, 2) for v in s_span] if s_span else None,
+                        })
+                        break
+            _ = st_lo
 
     # 3) 3C bulkheads match 3A hull contour width & height at same station_index
     for bhc in fcfg.get("bulkheads") or []:
@@ -1418,7 +1576,24 @@ _DEFAULT_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "ZOOM_MANIFEST": ("run_id", "dxf_path", "views"),
     "FULLSHIP_VS_ENGINEER_DELTA": ("run_id", "blind_candidate_dxf_sha256", "comparisons"),
     "NEGATIVE_ORACLE_CHECK": ("run_id", "oracle_dxf_path", "oracle_dxf_sha256", "gates"),
+    "ENGINEERING_GATES_PRE_NATIVE": ("run_id", "overall_pass", "gates"),
+    "PILOT_STAGE_REPORT": ("run_id", "stage", "overall_pass"),
+    "NATIVE_RECEIPT": ("run_id", "profile_id", "dxf_sha256", "dwg_sha256"),
 }
+
+REQUIRED_G15_CORE_ROSTER: tuple[str, ...] = (
+    "INTAKE_MANIFEST",
+    "SOURCE_HASH_MANIFEST",
+    "DESIGN_INVENTORY",
+    "SPEC_COVERAGE_REPORT",
+    "GATE0_PREFLIGHT",
+    "SOURCE_MAP",
+    "PART_REGISTRY",
+    "BOM",
+    "FULLSHIP_BLIND_HASH_LOCK",
+    "G14_CROSS_ZONE_3D_CONSISTENCY",
+    "HANDOFF_SUMMARY",
+)
 
 REQUIRED_FULL_GATE_ROSTER: tuple[str, ...] = (
     "G00A_INTAKE_AND_SOURCE_HASH",
@@ -1452,15 +1627,16 @@ def run_artifact_coherence_gate(
     allowed_roots: Sequence[Path] | None = None,
     expected_view_hashes: dict[str, str] | None = None,
     expected_source_hashes: dict[str, str] | None = None,
+    required_artifacts: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Gate G15: Verify every handover artifact shares run_id, trusted paths, mandatory fields, and external disk SHA-256."""
+    """Gate G15: Verify full handover roster, pre-read allowed_roots containment, mandatory fields, and disk SHA-256."""
     stale_items: list[dict[str, Any]] = []
     checked: list[str] = []
     artifact_sha256_map: dict[str, str] = {}
     parsed_artifacts: dict[str, dict[str, Any]] = {}
     checked_nested_files_count = 0
     exp_paths = expected_paths or {}
-    exp_art_hashes = expected_artifact_hashes or {}
+    exp_art_hashes = expected_artifact_hashes
     req_field_map: dict[str, tuple[str, ...]] = {k: v for k, v in _DEFAULT_REQUIRED_FIELDS.items()}
     if required_fields_by_artifact:
         for k, flds in required_fields_by_artifact.items():
@@ -1469,7 +1645,7 @@ def run_artifact_coherence_gate(
     trusted_roots = (
         [Path(r).resolve() for r in allowed_roots]
         if allowed_roots is not None
-        else list({p.resolve().parent for p in artifact_paths.values()})
+        else list({Path(p).resolve().parent for p in artifact_paths.values()})
     )
     norm_roots = [os.path.normcase(str(r)) for r in trusted_roots]
     exact_allowed_files: set[str] = {
@@ -1490,7 +1666,21 @@ def run_artifact_coherence_gate(
             ext_src_pins[os.path.normcase(str(sp.resolve()))] = str(sv)
             ext_src_pins[sp.name.lower()] = str(sv)
 
-    def _is_trusted_ref_path(raw_path: Any) -> tuple[bool, Path | None]:
+    def _has_symlink_component_inside_root(raw_path: Path, matched_root_norm: str) -> bool:
+        try:
+            abs_p = Path(os.path.abspath(str(raw_path)))
+        except OSError:
+            return True
+        if abs_p.is_symlink():
+            return True
+        for anc in abs_p.parents:
+            if os.path.normcase(os.path.abspath(str(anc))) == matched_root_norm:
+                break
+            if anc.exists() and anc.is_symlink():
+                return True
+        return False
+
+    def _is_trusted_ref_path(raw_path: Any, *, allow_exact_files: bool = True) -> tuple[bool, Path | None]:
         raw_s = str(raw_path).strip()
         if not raw_s or "\x00" in raw_s or raw_s.startswith(("\\\\", "//")):
             return False, None
@@ -1502,11 +1692,13 @@ def run_artifact_coherence_gate(
         except OSError:
             return False, None
         rn = os.path.normcase(str(rp))
-        if rn in exact_allowed_files:
+        if allow_exact_files and rn in exact_allowed_files:
             return True, rp
         for nr in norm_roots:
             nr_prefix = nr.rstrip("\\/") + os.sep
             if rn == nr or rn.startswith(nr_prefix):
+                if _has_symlink_component_inside_root(ref_p, nr):
+                    return False, None
                 return True, rp
         return False, None
 
@@ -1544,21 +1736,29 @@ def run_artifact_coherence_gate(
                 })
 
     for label, path in artifact_paths.items():
-        if not path.exists():
-            stale_items.append({"artifact": label, "path": str(path), "reason": "MISSING_FILE"})
+        trusted_top, safe_path = _is_trusted_ref_path(path, allow_exact_files=False)
+        if not trusted_top or safe_path is None:
+            stale_items.append({"artifact": label, "path": str(path), "reason": "UNTRUSTED_ARTIFACT_PATH"})
+            continue
+        if not safe_path.exists():
+            stale_items.append({"artifact": label, "path": str(safe_path), "reason": "MISSING_FILE"})
             continue
         checked.append(label)
-        disk_art_sha = sha256_file(path)
+        disk_art_sha = sha256_file(safe_path)
         artifact_sha256_map[label] = disk_art_sha
-        if label in exp_art_hashes and exp_art_hashes[label] and disk_art_sha != exp_art_hashes[label]:
-            stale_items.append({
-                "artifact": label,
-                "reason": "ARTIFACT_CONTENT_HASH_MISMATCH",
-                "expected_sha256": exp_art_hashes[label],
-                "actual_sha256": disk_art_sha,
-            })
+        if exp_art_hashes is not None:
+            pinned_art = exp_art_hashes.get(label)
+            if not pinned_art:
+                stale_items.append({"artifact": label, "reason": "UNPINNED_ARTIFACT_HASH"})
+            elif disk_art_sha != pinned_art:
+                stale_items.append({
+                    "artifact": label,
+                    "reason": "ARTIFACT_CONTENT_HASH_MISMATCH",
+                    "expected_sha256": pinned_art,
+                    "actual_sha256": disk_art_sha,
+                })
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(safe_path.read_text(encoding="utf-8"))
         except Exception as exc:
             stale_items.append({"artifact": label, "reason": f"INVALID_JSON: {exc}"})
             continue
@@ -1678,11 +1878,11 @@ def run_artifact_coherence_gate(
             if isinstance(data.get(list_key), list):
                 for sf in data[list_key]:
                     if isinstance(sf, dict) and sf.get("path"):
-                        sf_path = Path(str(sf["path"]))
-                        sf_name = str(sf.get("name") or sf_path.name)
+                        sf_ok, sf_resolved = _is_trusted_ref_path(sf["path"])
+                        sf_name = str(sf.get("name") or Path(str(sf["path"])).name)
                         ext_pin = (
-                            ext_src_pins.get(os.path.normcase(str(sf_path.resolve())))
-                            if _is_trusted_ref_path(sf["path"])[0]
+                            ext_src_pins.get(os.path.normcase(str(sf_resolved)))
+                            if (sf_ok and sf_resolved is not None)
                             else None
                         )
                         if not ext_pin:
@@ -1699,34 +1899,58 @@ def run_artifact_coherence_gate(
                             })
                         _check_file_ref(label, f"{list_key}:{sf_name}", sf["path"], None, ext_pin)
 
-    # Verify HANDOFF_SUMMARY.artifact_sha256_map binds every handover artifact's exact on-disk SHA-256
+    # Verify HANDOFF_SUMMARY binds every handover artifact's exact on-disk SHA-256 & optional stage paths
     hs_data = parsed_artifacts.get("HANDOFF_SUMMARY")
-    if isinstance(hs_data, dict) and isinstance(hs_data.get("artifact_sha256_map"), dict):
-        hmap = hs_data["artifact_sha256_map"]
-        for lbl, disk_sha in artifact_sha256_map.items():
-            if lbl == "HANDOFF_SUMMARY":
-                continue
-            if lbl not in hmap:
-                stale_items.append({"artifact": "HANDOFF_SUMMARY", "reason": f"MISSING_IN_HANDOFF_HASH_MAP:{lbl}"})
-            elif hmap[lbl] != disk_sha:
-                stale_items.append({
-                    "artifact": "HANDOFF_SUMMARY",
-                    "reason": f"HANDOFF_ARTIFACT_HASH_MISMATCH:{lbl}",
-                    "expected_sha256": disk_sha,
-                    "actual_sha256": hmap[lbl],
-                })
+    if isinstance(hs_data, dict):
+        for opt_field, opt_lbl in (
+            ("zoom_manifest_path", "ZOOM_MANIFEST"),
+            ("delta_json_path", "FULLSHIP_VS_ENGINEER_DELTA"),
+            ("negative_oracle_path", "NEGATIVE_ORACLE_CHECK"),
+            ("engineering_gates_pre_native_path", "ENGINEERING_GATES_PRE_NATIVE"),
+            ("pilot_stage_report_path", "PILOT_STAGE_REPORT"),
+            ("native_receipt_path", "NATIVE_RECEIPT"),
+        ):
+            if hs_data.get(opt_field) and opt_lbl not in checked:
+                stale_items.append({"artifact": "HANDOFF_SUMMARY", "reason": f"MISSING_DECLARED_HANDOFF_ARTIFACT:{opt_lbl}"})
+        if isinstance(hs_data.get("artifact_sha256_map"), dict):
+            hmap = hs_data["artifact_sha256_map"]
+            for lbl, disk_sha in artifact_sha256_map.items():
+                if lbl == "HANDOFF_SUMMARY":
+                    continue
+                if lbl not in hmap:
+                    stale_items.append({"artifact": "HANDOFF_SUMMARY", "reason": f"MISSING_IN_HANDOFF_HASH_MAP:{lbl}"})
+                elif hmap[lbl] != disk_sha:
+                    stale_items.append({
+                        "artifact": "HANDOFF_SUMMARY",
+                        "reason": f"HANDOFF_ARTIFACT_HASH_MISMATCH:{lbl}",
+                        "expected_sha256": disk_sha,
+                        "actual_sha256": hmap[lbl],
+                    })
+            for lbl_h in hmap:
+                if lbl_h not in artifact_sha256_map:
+                    stale_items.append({"artifact": "HANDOFF_SUMMARY", "reason": f"UNEXPECTED_HANDOFF_HASH_MAP_ENTRY:{lbl_h}"})
 
-    ok = len(checked) > 0 and len(stale_items) == 0
+    exp_roster = tuple(required_artifacts) if required_artifacts is not None else REQUIRED_G15_CORE_ROSTER
+    if not exp_roster:
+        stale_items.append({"artifact": "ROSTER", "reason": "EMPTY_REQUIRED_ROSTER"})
+    missing_required_artifacts = [r for r in exp_roster if r not in checked]
+    for req_lbl in missing_required_artifacts:
+        if req_lbl not in artifact_paths:
+            stale_items.append({"artifact": req_lbl, "reason": "MISSING_REQUIRED_ARTIFACT"})
+
+    ok = len(checked) > 0 and len(exp_roster) > 0 and len(missing_required_artifacts) == 0 and len(stale_items) == 0
     return {
         "gate": "G15_ARTIFACT_SET_COHERENCE",
         "status": "PASS" if ok else "FAIL",
         "coherence_verdict": "COHERENT" if ok else "STALE_ARTIFACT_SET",
         "run_id": expected_run_id,
+        "required_artifacts": list(exp_roster),
+        "missing_required_artifacts": missing_required_artifacts,
         "checked_artifacts": checked,
         "artifact_sha256_map": artifact_sha256_map,
         "checked_nested_files_count": checked_nested_files_count,
         "stale_count": len(stale_items),
-        "stale_items": stale_items[:15],
+        "stale_items": stale_items[:50],
     }
 
 
@@ -1879,7 +2103,16 @@ def _validate_gate_evidence(merged_gates: dict[str, Any], g01_09: dict[str, Any]
         _chk_zero("G15", v, ("stale_count",))
         ca = v.get("checked_artifacts")
         am = v.get("artifact_sha256_map")
-        if v.get("coherence_verdict") != "COHERENT" or not isinstance(ca, list) or len(ca) == 0 or not isinstance(am, dict) or len(am) < len(ca):
+        mra = v.get("missing_required_artifacts")
+        if (
+            v.get("coherence_verdict") != "COHERENT"
+            or not isinstance(ca, list)
+            or len(ca) == 0
+            or not isinstance(am, dict)
+            or len(am) < len(ca)
+            or (mra is not None and mra != [])
+            or not all(req in ca and req in am for req in REQUIRED_G15_CORE_ROSTER)
+        ):
             failures.append("G15:coherence_evidence")
 
     return failures
@@ -1997,3 +2230,471 @@ def merge_gate_reports(
         "dwg_sha256": g01_09.get("dwg_sha256"),
         "gates": merged_gates,
     }
+
+
+def audit_cnc_labels_and_arrows(
+    dxf_path: Path,
+    source_map_path: Path,
+    spec: dict[str, Any],
+    *,
+    run_id: str = "",
+    out_path: Path | None = None,
+    dxf_label: str = "CANDIDATE",
+) -> dict[str, Any]:
+    """Independently verify CNC label clearance, DN curve-slice equivalence, SM uniqueness, and interior L-arrows."""
+    doc = ezdxf.readfile(dxf_path)
+    msp = doc.modelspace()
+    smap = json.loads(Path(source_map_path).read_text(encoding="utf-8"))
+    prof_id = str(smap.get("profile_id") or (spec.get("presentation_profile") or {}).get("profile_id") or "GENERIC_MARINE_2D")
+    prof = load_profile(prof_id, allow_external_profile_path=False)
+    fab_layers = {str(x).upper() for x in (prof.get("closed_fabrication_contour_layers") or ["0"])}
+    ref_layers = list(prof.get("reference_graphic_layers") or ["DOTHI"])
+    text_layer = "chu" if "chu" in ref_layers else (ref_layers[-1] if ref_layers else "chu")
+    datum_layers = {str(x).upper() for x in (prof.get("centerline_or_datum_layers") or ["CHUAN"])}
+
+    fcfg = spec.get("fullship_config") or {}
+    pl_cfg = fcfg.get("part_labeling") or {}
+    labeling_enabled = bool(pl_cfg.get("enabled", True))
+    shared_dn_label = str(pl_cfg.get("shared_dn_label", "DN")).strip() or "DN"
+    dn_match_tol_mm = float(pl_cfg.get("dn_match_tol_mm", 0.5))
+    arrow_cfg = pl_cfg.get("orientation_arrow") or {}
+    arrow_enabled = bool(
+        arrow_cfg.get("enabled", not bool((spec.get("plate_extraction") or {}).get("arrow_outside_contour", True)))
+    )
+    arrow_color_expected = int(arrow_cfg.get("color", 7))
+
+    # Index DXF contours independently by handle and fingerprint (supports post-DXFOUT handle renumbering)
+    contour_by_handle: dict[str, tuple[Any, list[tuple[float, float]], list[tuple[tuple[float, float], tuple[float, float]]], tuple[float, float, float, float]]] = {}
+    contour_by_fp: dict[str, list[str]] = collections.defaultdict(list)
+    for e in msp:
+        if e.dxftype() != "LWPOLYLINE":
+            continue
+        if str(e.dxf.layer).upper() not in fab_layers or not bool(e.closed):
+            continue
+        pts, _ = sample_lwpolyline_bulge_safe(e)
+        ring = _clean_ring_points(pts)
+        if len(ring) < 3:
+            continue
+        xs = [p[0] for p in ring]
+        ys = [p[1] for p in ring]
+        edges = [(ring[k], ring[(k + 1) % len(ring)]) for k in range(len(ring))]
+        cbox = (min(xs), min(ys), max(xs), max(ys))
+        h_s = str(e.dxf.handle)
+        contour_by_handle[h_s] = (e, ring, edges, cbox)
+        contour_by_fp[compute_geometry_fingerprint(e)].append(h_s)
+
+    # Index chu TEXT, leader LINEs, and 9-vertex white L-arrows + CHUAN lines + DIMENSIONs independently
+    chu_texts_by_handle: dict[str, tuple[Any, tuple[float, float, float, float, str]]] = {}
+    chu_texts_by_str: dict[str, list[tuple[str, tuple[float, float, float, float, str]]]] = collections.defaultdict(list)
+    chu_lines: list[tuple[str, tuple[float, float], tuple[float, float]]] = []
+    chu_arrows_by_handle: dict[str, tuple[Any, list[tuple[float, float]], tuple[float, float, float, float]]] = {}
+    chu_arrows_list: list[tuple[str, Any, list[tuple[float, float]], tuple[float, float, float, float]]] = []
+    chuan_segs: list[tuple[tuple[float, float, float, float], tuple[float, float], tuple[float, float]]] = []
+    dim_boxes: list[tuple[float, float, float, float]] = []
+
+    for e in msp:
+        dt = e.dxftype()
+        ly = str(e.dxf.get("layer", ""))
+        if dt == "TEXT" and ly == text_layer:
+            tb = _text_entity_bbox(e, clip_label=False)
+            if tb is not None:
+                th = str(e.dxf.handle)
+                chu_texts_by_handle[th] = (e, tb)
+                chu_texts_by_str[tb[4].strip()].append((th, tb))
+        elif dt == "LINE" and ly == text_layer:
+            s_pt = (float(e.dxf.start.x), float(e.dxf.start.y))
+            e_pt = (float(e.dxf.end.x), float(e.dxf.end.y))
+            chu_lines.append((str(e.dxf.handle), s_pt, e_pt))
+        elif dt == "LWPOLYLINE" and ly == text_layer and (not bool(e.closed)) and len(e) == 9:
+            apts = [(float(p[0]), float(p[1])) for p in e.get_points("xy")]
+            axs = [p[0] for p in apts]
+            ays = [p[1] for p in apts]
+            abox = (min(axs), min(ays), max(axs), max(ays))
+            ah = str(e.dxf.handle)
+            chu_arrows_by_handle[ah] = (e, apts, abox)
+            chu_arrows_list.append((ah, e, apts, abox))
+        elif ly.upper() in datum_layers and dt in ("LINE", "LWPOLYLINE"):
+            if dt == "LINE":
+                seg_pts = [(float(e.dxf.start.x), float(e.dxf.start.y)), (float(e.dxf.end.x), float(e.dxf.end.y))]
+            else:
+                seg_pts = [(float(p[0]), float(p[1])) for p in e.get_points("xy")]
+            for si in range(len(seg_pts) - 1):
+                a_p, b_p = seg_pts[si], seg_pts[si + 1]
+                sbox = (min(a_p[0], b_p[0]), min(a_p[1], b_p[1]), max(a_p[0], b_p[0]), max(a_p[1], b_p[1]))
+                chuan_segs.append((sbox, a_p, b_p))
+        elif dt == "DIMENSION":
+            dtb, _ = _extract_dim_mtext_info(e)
+            if dtb is not None:
+                dim_boxes.append(dtb[:4])
+
+    fab_recs = [
+        r for r in (smap.get("suon_parts") or [])
+        if str(r.get("layer", "")).upper() in fab_layers and str(r.get("role", "")) != "REVIEW_WITNESS"
+    ]
+
+    # Spatial cell grid over contours for fast neighbor / exterior collision queries
+    fab_infos: list[dict[str, Any]] = []
+    contour_failures: list[dict[str, Any]] = []
+    for rec in fab_recs:
+        pcode = str(rec.get("part_code", ""))
+        ch = str(rec.get("handle", ""))
+        c_entry = contour_by_handle.get(ch)
+        if c_entry is None:
+            fp_h = contour_by_fp.get(str(rec.get("geometry_fingerprint", "")), [])
+            if fp_h:
+                c_entry = contour_by_handle.get(fp_h[0])
+        if c_entry is None:
+            contour_failures.append({"part_code": pcode, "reason": "MISSING_HOST_CONTOUR"})
+            continue
+        ent, ring, edges, cbox = c_entry
+        fab_infos.append({"rec": rec, "ent": ent, "ring": ring, "edges": edges, "cbox": cbox})
+
+    label_failures: list[dict[str, Any]] = []
+    label_chuan_hits: list[dict[str, Any]] = []
+    label_arrow_overlaps: list[dict[str, Any]] = []
+    arrow_failures: list[dict[str, Any]] = []
+    arrow_records: list[dict[str, Any]] = []
+    label_interior_count = 0
+    label_outside_leader_count = 0
+    min_label_edge_clearance: float | None = None
+    sm_scantling_map = {str(sc.get("code", "")): sc for sc in (fcfg.get("side_stringers") or []) if isinstance(sc, dict)}
+
+    for idx_f, info in enumerate(fab_infos):
+        rec = info["rec"]
+        ring = info["ring"]
+        edges = info["edges"]
+        cbox = info["cbox"]
+        pcode = str(rec.get("part_code", ""))
+        lbl_expected = str(rec.get("drawing_label") or pcode)
+        mode = str(rec.get("label_placement_mode") or "INTERIOR").upper()
+
+        # 1) Label resolution & clearance audit
+        lbox: tuple[float, float, float, float] | None = None
+        if labeling_enabled:
+            lh = str(rec.get("label_handle", ""))
+            tb_resolved: tuple[float, float, float, float, str] | None = None
+            if lh and lh in chu_texts_by_handle:
+                tb_cand = chu_texts_by_handle[lh][1]
+                if tb_cand[4].strip() == lbl_expected:
+                    tb_resolved = tb_cand
+            if tb_resolved is None:
+                # Spatial fallback (supports post-DXFOUT renumbered handles)
+                best_d = float("inf")
+                cx_host = 0.5 * (cbox[0] + cbox[2])
+                cy_host = 0.5 * (cbox[1] + cbox[3])
+                for _, cand_tb in chu_texts_by_str.get(lbl_expected, ()):
+                    txm = 0.5 * (cand_tb[0] + cand_tb[2])
+                    tym = 0.5 * (cand_tb[1] + cand_tb[3])
+                    if mode == "INTERIOR":
+                        if cbox[0] - 2.0 <= txm <= cbox[2] + 2.0 and cbox[1] - 2.0 <= tym <= cbox[3] + 2.0 and point_in_polygon((txm, tym), ring):
+                            tb_resolved = cand_tb
+                            break
+                    else:
+                        if cbox[0] - 200.0 <= txm <= cbox[2] + 200.0 and cbox[1] - 200.0 <= tym <= cbox[3] + 2000.0:
+                            d = math.hypot(txm - cx_host, tym - cy_host)
+                            if d < best_d:
+                                best_d = d
+                                tb_resolved = cand_tb
+            if tb_resolved is None:
+                label_failures.append({"part_code": pcode, "drawing_label": lbl_expected, "reason": "MISSING_OR_MISMATCHED_TEXT"})
+            else:
+                lbox = tb_resolved[:4]
+                lcorners = [(lbox[0], lbox[1]), (lbox[2], lbox[1]), (lbox[2], lbox[3]), (lbox[0], lbox[3])]
+                lcenter = (0.5 * (lbox[0] + lbox[2]), 0.5 * (lbox[1] + lbox[3]))
+                if mode == "OUTSIDE_WITH_LEADER":
+                    if any(point_in_polygon(pt, ring) for pt in (*lcorners, lcenter)) or any(_segment_hits_box(e0, e1, lbox, margin=0.0) for e0, e1 in edges):
+                        label_failures.append({"part_code": pcode, "drawing_label": lbl_expected, "reason": "OUTSIDE_LABEL_OVERLAPS_HOST"})
+                    # Require a valid leader LINE on chu linking lbox to host contour
+                    ldh = str(rec.get("leader_handle", ""))
+                    leader_ok = False
+                    lpad = (lbox[0] - 3.0, lbox[1] - 3.0, lbox[2] + 3.0, lbox[3] + 3.0)
+                    for cand_lh, s_pt, e_pt in chu_lines:
+                        if ldh and cand_lh != ldh and any(cl[0] == ldh for cl in chu_lines):
+                            continue
+                        p0_in_t = lpad[0] <= s_pt[0] <= lpad[2] and lpad[1] <= s_pt[1] <= lpad[3]
+                        p1_in_t = lpad[0] <= e_pt[0] <= lpad[2] and lpad[1] <= e_pt[1] <= lpad[3]
+                        if p0_in_t:
+                            other = e_pt
+                        elif p1_in_t:
+                            other = s_pt
+                        else:
+                            continue
+                        if min(_seg_pt_dist(other, e0, e1) for e0, e1 in edges) <= 3.0:
+                            leader_ok = True
+                            break
+                    if not leader_ok:
+                        label_failures.append({"part_code": pcode, "drawing_label": lbl_expected, "reason": "MISSING_OR_DETACHED_LEADER"})
+                    else:
+                        label_outside_leader_count += 1
+                else:
+                    if not all(point_in_polygon(pt, ring) for pt in (*lcorners, lcenter)) or any(_segment_hits_box(e0, e1, lbox, margin=0.0) for e0, e1 in edges):
+                        label_failures.append({"part_code": pcode, "drawing_label": lbl_expected, "reason": "INTERIOR_LABEL_TOUCHES_OR_ESCAPES_HOST"})
+                    else:
+                        label_interior_count += 1
+
+                clr = min(_seg_pt_dist(pt, e0, e1) for pt in lcorners for e0, e1 in edges)
+                if min_label_edge_clearance is None or clr < min_label_edge_clearance:
+                    min_label_edge_clearance = clr
+
+                # Check neighboring contour intersection, DIMENSION overlap, and CHUAN datum crossing
+                for j_f, ninfo in enumerate(fab_infos):
+                    if j_f == idx_f:
+                        continue
+                    nb = ninfo["cbox"]
+                    if nb[2] < lbox[0] - 1.0 or nb[0] > lbox[2] + 1.0 or nb[3] < lbox[1] - 1.0 or nb[1] > lbox[3] + 1.0:
+                        continue
+                    if any(_segment_hits_box(ne0, ne1, lbox, margin=0.5) for ne0, ne1 in ninfo["edges"]):
+                        label_failures.append({"part_code": pcode, "drawing_label": lbl_expected, "reason": f"LABEL_HITS_NEIGHBOR:{ninfo['rec'].get('part_code')}"})
+                        break
+                for db in dim_boxes:
+                    if _bbox_overlap(db, lbox, min_overlap=1.0) is not None:
+                        label_failures.append({"part_code": pcode, "drawing_label": lbl_expected, "reason": "LABEL_OVERLAPS_DIM_MTEXT"})
+                        break
+                for sb, c0, c1 in chuan_segs:
+                    if sb[2] < lbox[0] - 0.5 or sb[0] > lbox[2] + 0.5 or sb[3] < lbox[1] - 0.5 or sb[1] > lbox[3] + 0.5:
+                        continue
+                    if _segment_hits_box(c0, c1, lbox, margin=0.5):
+                        label_chuan_hits.append({"part_code": pcode, "drawing_label": lbl_expected, "reason": "LABEL_CROSSES_CHUAN_LINE"})
+                        break
+
+        # 2) Arrow audit (independent 9-vtx open LWPOLYLINE on chu + host contour check)
+        if arrow_enabled:
+            ah = str(rec.get("arrow_handle", ""))
+            a_entry = chu_arrows_by_handle.get(ah) if ah else None
+            if a_entry is None:
+                for _, cand_e, cand_pts, cand_box in chu_arrows_list:
+                    if cand_box[0] >= cbox[0] - 1.0 and cand_box[2] <= cbox[2] + 1.0 and cand_box[1] >= cbox[1] - 1.0 and cand_box[3] <= cbox[3] + 1.0:
+                        if all(point_in_polygon(pt, ring) for pt in cand_pts):
+                            a_entry = (cand_e, cand_pts, cand_box)
+                            break
+            if a_entry is None:
+                arrow_failures.append({"part_code": pcode, "reason": "MISSING_ARROW_ENTITY"})
+            else:
+                aent, apts, abox = a_entry
+                col_a = int(aent.dxf.get("color", 0))
+                if col_a != arrow_color_expected or len(apts) != 9 or bool(aent.closed):
+                    arrow_failures.append({"part_code": pcode, "reason": f"INVALID_ARROW_STYLE:color={col_a},len={len(apts)}"})
+                elif not all(point_in_polygon(pt, ring) for pt in apts):
+                    arrow_failures.append({"part_code": pcode, "reason": "ARROW_ESCAPED_HOST_CONTOUR"})
+                else:
+                    arm_measured = round(math.hypot(apts[1][0] - apts[4][0], apts[1][1] - apts[4][1]), 2)
+                    if lbox is not None and _bbox_overlap(abox, lbox, min_overlap=1.0) is not None:
+                        label_arrow_overlaps.append({"part_code": pcode, "drawing_label": lbl_expected, "reason": "LABEL_OVERLAPS_ARROW"})
+                    m_st = _STATION_CODE_RE.match(pcode)
+                    st_num = int(m_st.group(1)) if m_st else None
+                    role_s = str(rec.get("role", ""))
+                    if role_s == "LONGITUDINAL_GIRDER_1TO1":
+                        a_dir = rec.get("arrow_direction") or {"x_axis": "+X=MUI(FWD)", "y_axis": "+Y=BOONG"}
+                        m_face = rec.get("marking_face") or "PORT_INBOARD_FACE"
+                    elif role_s == "SIDE_STRINGER_1TO1":
+                        a_dir = rec.get("arrow_direction") or {"x_axis": "+X=MUI(FWD)", "y_axis": "+Y=MAN(OUTBOARD)"}
+                        m_face = rec.get("marking_face") or "TOP_FACE"
+                    else:
+                        a_dir = rec.get("arrow_direction") or {"x_axis": "+X=CL/PHAI", "y_axis": "+Y=BOONG"}
+                        m_face = rec.get("marking_face") or "AFT_FACE"
+                    arrow_records.append({
+                        "arrow_host_part": pcode,
+                        "arrow_tip_inside_host": True,
+                        "arrow_direction": a_dir,
+                        "marking_face": m_face,
+                        "material_face": str(rec.get("material_face", "")),
+                        "print_scale_visibility": {
+                            "arm_len_mm": arm_measured,
+                            "paper_mm_at_1_to_1": arm_measured,
+                            "paper_mm_at_1_to_10": round(arm_measured / 10.0, 2),
+                            "paper_mm_at_1_to_50": round(arm_measured / 50.0, 2),
+                            "engineer_template_50mm_ratio": round(arm_measured / 50.0, 3),
+                            "visible_cnc_1_to_1": arm_measured >= 12.0,
+                        },
+                        "source_locator": {
+                            "source_file": str(rec.get("source_file", "")),
+                            "source_layer": str(rec.get("source_layer", "")),
+                            "source_handle": str(rec.get("source_handle", "")),
+                            "panel": str(rec.get("panel", "")),
+                            "station_index": st_num,
+                        },
+                    })
+
+    # 3) Independent DN curve-slice equivalence audit directly from DXF geometry
+    dn_entries: list[dict[str, Any]] = []
+    for info in fab_infos:
+        rec = info["rec"]
+        pcode = str(rec.get("part_code", ""))
+        if "-DN" not in pcode and str(rec.get("role", "")) != "FLOOR_BAY_INTERRUPTED":
+            continue
+        prof_dn = resample_contour_y_slices(info["ring"], n_slices=21)
+        m_st = _STATION_CODE_RE.match(pcode)
+        dn_entries.append({
+            "part_code": pcode,
+            "drawing_label": str(rec.get("drawing_label") or pcode),
+            "shape_group_id": str(rec.get("shape_group_id") or "UNIQUE"),
+            "thickness_tag": str(rec.get("thickness_tag", "")),
+            "role": str(rec.get("role", "")),
+            "station": int(m_st.group(1)) if m_st else None,
+            "prof": prof_dn,
+        })
+
+    dn_by_group: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    for de in dn_entries:
+        if de["shape_group_id"] != "UNIQUE":
+            dn_by_group[de["shape_group_id"]].append(de)
+
+    dn_false_merges: list[dict[str, Any]] = []
+    for gid, grp_items in sorted(dn_by_group.items()):
+        for gi in range(len(grp_items)):
+            a = grp_items[gi]
+            for gj in range(gi + 1, len(grp_items)):
+                b = grp_items[gj]
+                if a["thickness_tag"] != b["thickness_tag"] or a["role"] != b["role"]:
+                    dn_false_merges.append({"group_id": gid, "part_a": a["part_code"], "part_b": b["part_code"], "reason": "THK_OR_ROLE_MISMATCH"})
+                    break
+                d_ab = contour_y_slices_max_diff(a["prof"], b["prof"])
+                if d_ab > dn_match_tol_mm + 0.05:
+                    dn_false_merges.append({"group_id": gid, "part_a": a["part_code"], "part_b": b["part_code"], "curve_diff_mm": round(d_ab, 3), "reason": "CURVE_DIFF_EXCEEDS_TOL"})
+                    break
+
+    dn_missed_identical: list[dict[str, Any]] = []
+    dn_unique_exceptions: list[dict[str, Any]] = []
+    unique_dns = [de for de in dn_entries if de["drawing_label"] != shared_dn_label]
+    for u_idx, ua in enumerate(unique_dns):
+        ua_w, ua_h, _ = ua["prof"]
+        best_diff = float("inf")
+        best_peer = ""
+        for ob in dn_entries:
+            if ob["part_code"] == ua["part_code"]:
+                continue
+            if ob["thickness_tag"] != ua["thickness_tag"] or ob["role"] != ua["role"]:
+                continue
+            ob_w, ob_h, _ = ob["prof"]
+            if abs(ua_w - ob_w) > 30.0 or abs(ua_h - ob_h) > 30.0:
+                continue
+            d_u = contour_y_slices_max_diff(ua["prof"], ob["prof"])
+            if d_u < best_diff:
+                best_diff = d_u
+                best_peer = ob["part_code"]
+        dn_unique_exceptions.append({
+            "part_code": ua["part_code"],
+            "drawing_label": ua["drawing_label"],
+            "station": ua["station"],
+            "thickness_tag": ua["thickness_tag"],
+            "w_mm": round(ua_w, 2),
+            "h_mm": round(ua_h, 2),
+            "nearest_part_code": best_peer,
+            "min_curve_diff_mm": round(best_diff, 3) if math.isfinite(best_diff) else None,
+            "reason": "DISTINCT_CURVE_GT_TOL" if best_diff > dn_match_tol_mm else "WITHIN_TOL_MISSED_SHARED_DN",
+        })
+        for vb in unique_dns[u_idx + 1:]:
+            if vb["thickness_tag"] != ua["thickness_tag"] or vb["role"] != ua["role"]:
+                continue
+            vb_w, vb_h, _ = vb["prof"]
+            if abs(ua_w - vb_w) > dn_match_tol_mm + 0.05 or abs(ua_h - vb_h) > dn_match_tol_mm + 0.05:
+                continue
+            d_uv = contour_y_slices_max_diff(ua["prof"], vb["prof"])
+            if d_uv <= dn_match_tol_mm:
+                dn_missed_identical.append({"part_a": ua["part_code"], "part_b": vb["part_code"], "label_a": ua["drawing_label"], "label_b": vb["drawing_label"], "curve_diff_mm": round(d_uv, 3), "reason": "IDENTICAL_UNIQUE_PAIR"})
+        for gid, grp_items in sorted(dn_by_group.items()):
+            rep = grp_items[0]
+            if rep["thickness_tag"] != ua["thickness_tag"] or rep["role"] != ua["role"]:
+                continue
+            rw, rh, _ = rep["prof"]
+            if abs(ua_w - rw) > dn_match_tol_mm + 0.05 or abs(ua_h - rh) > dn_match_tol_mm + 0.05:
+                continue
+            if all(contour_y_slices_max_diff(ua["prof"], m["prof"]) <= dn_match_tol_mm for m in grp_items):
+                dn_missed_identical.append({"part_a": ua["part_code"], "part_b": gid, "label_a": ua["drawing_label"], "label_b": shared_dn_label, "reason": "MATCHES_EXISTING_SHARED_GROUP"})
+                break
+
+    # 4) Independent SM uniqueness & scantling provenance check directly from DXF
+    sm_entries: list[dict[str, Any]] = []
+    for info in fab_infos:
+        rec = info["rec"]
+        if str(rec.get("role", "")) != "SIDE_STRINGER_1TO1":
+            continue
+        pcode = str(rec.get("part_code", ""))
+        sm_prof = resample_contour_y_slices(info["ring"], n_slices=21)
+        fp_dx = compute_geometry_fingerprint(info["ent"])
+        base_code = re.sub(r"_\d+$", "", pcode)
+        scfg = sm_scantling_map.get(base_code, {})
+        sm_entries.append({
+            "code": pcode,
+            "base_code": base_code,
+            "z_mm": scfg.get("z_mm"),
+            "length_mm": round(sm_prof[0], 2),
+            "breadth_mm": round(sm_prof[1], 2),
+            "geometry_fingerprint": fp_dx,
+            "web_width_mm": scfg.get("web_width_mm"),
+            "thickness_tag": str(rec.get("thickness_tag", "")),
+            "scantling_source_status": str(scfg.get("scantling_source_status") or "PROCESS_PARAM_UNVERIFIED"),
+            "open_gaps": list(rec.get("open_gaps") or []),
+            "label_placement_mode": str(rec.get("label_placement_mode") or "INTERIOR"),
+            "_prof": sm_prof,
+        })
+    sm_duplicate_curves: list[dict[str, Any]] = []
+    for si in range(len(sm_entries)):
+        for sj in range(si + 1, len(sm_entries)):
+            sa, sb = sm_entries[si], sm_entries[sj]
+            if sa["base_code"] == sb["base_code"]:
+                continue
+            d_sm = contour_y_slices_max_diff(sa["_prof"], sb["_prof"])
+            if sa["geometry_fingerprint"] == sb["geometry_fingerprint"] or d_sm <= 0.5:
+                sm_duplicate_curves.append({"sm_a": sa["code"], "sm_b": sb["code"], "curve_diff_mm": round(d_sm, 3)})
+    sm_provenance_records = [{k: v for k, v in e.items() if k != "_prof"} for e in sm_entries]
+
+    ok = (
+        len(contour_failures) == 0
+        and len(label_failures) == 0
+        and len(label_chuan_hits) == 0
+        and len(label_arrow_overlaps) == 0
+        and len(dn_missed_identical) == 0
+        and len(dn_false_merges) == 0
+        and len(sm_duplicate_curves) == 0
+        and len(arrow_failures) == 0
+    )
+    payload = {
+        "run_id": run_id,
+        "dxf_label": dxf_label,
+        "dxf_path": str(dxf_path),
+        "dxf_sha256": sha256_file(dxf_path),
+        "status": "PASS" if ok else "FAIL",
+        "label_placement_policy": "ENGINEER_CLASS_MATCHED (3A/3C/CD=INTERIOR_CNC_MARKING, SM=OUTSIDE_WITH_LEADER_OR_SPEC)",
+        "engineer_reference_evidence": "70.LS-2615SD- CN KHANH- DONG R3.dxf: chu=118/118 inside, ANH TRUNG=748/848 inside (50mm/40mm), Gas=SM callouts outside/near arrows, 957/957 50x50mm L-arrows",
+        "fabrication_part_count": len(fab_recs),
+        "labeling_enabled": labeling_enabled,
+        "arrow_enabled": arrow_enabled,
+        "label_interior_count": label_interior_count,
+        "label_outside_leader_count": label_outside_leader_count,
+        "min_label_edge_clearance_mm": round(min_label_edge_clearance, 2) if min_label_edge_clearance is not None else None,
+        "arrow_verified_count": len(arrow_records),
+        "dn_total_count": len(dn_entries),
+        "dn_shared_count": len(dn_entries) - len(unique_dns),
+        "dn_shared_group_count": len(dn_by_group),
+        "dn_unique_count": len(unique_dns),
+        "dn_match_tol_mm": dn_match_tol_mm,
+        "sm_strip_count": len(sm_provenance_records),
+        "sm_unique_curve_count": len({e["geometry_fingerprint"] for e in sm_provenance_records}),
+        "contour_failure_count": len(contour_failures),
+        "label_failure_count": len(label_failures),
+        "label_chuan_hit_count": len(label_chuan_hits),
+        "label_arrow_overlap_count": len(label_arrow_overlaps),
+        "dn_missed_identical_count": len(dn_missed_identical),
+        "dn_false_merge_count": len(dn_false_merges),
+        "sm_duplicate_curve_count": len(sm_duplicate_curves),
+        "arrow_failure_count": len(arrow_failures),
+        "contour_failures": contour_failures[:25],
+        "label_failures": label_failures[:25],
+        "label_chuan_hits": label_chuan_hits[:25],
+        "label_arrow_overlaps": label_arrow_overlaps[:25],
+        "dn_missed_identical": dn_missed_identical[:25],
+        "dn_false_merges": dn_false_merges[:25],
+        "sm_duplicate_curves": sm_duplicate_curves[:25],
+        "arrow_failures": arrow_failures[:25],
+        "dn_unique_exceptions": dn_unique_exceptions,
+        "sm_provenance_records": sm_provenance_records,
+        "arrow_records": arrow_records,
+    }
+    if out_path is not None:
+        op = Path(out_path)
+        if op.exists() and op.is_symlink():
+            raise ValueError(f"SYMLINK_WRITE_TARGET_FORBIDDEN: {op}")
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return payload

@@ -11,6 +11,7 @@ from dxf_builder_lib.marine.cad_production_gates import (
     _receipt_input_immutable,
     _receipt_native_execution_ok,
     assert_no_source_path_alias,
+    compute_geometry_fingerprint,
     create_clean_cad_doc,
     load_profile,
     reconcile_native_dxf_docs,
@@ -183,3 +184,56 @@ def test_int03_reconcile_native_dxf_docs_and_receipt_enforcement() -> None:
     assert _receipt_native_execution_ok(base_receipt, require_reconciliation=True) is False
     assert _receipt_native_execution_ok({**base_receipt, "reconciliation": rec_bad}, require_reconciliation=True) is False
     assert _receipt_native_execution_ok({**base_receipt, "reconciliation": rec_g05}, require_reconciliation=True, expect_live_dim_delta=0) is True
+
+
+def test_sec_p1_4_fingerprint_and_reconciliation_reject_flipped_bulge_or_reordered_vertices() -> None:
+    def _doc_with_pts(pts):
+        d = create_clean_cad_doc(layers=[("SUON", 7, "CONTINUOUS")])
+        e = d.modelspace().add_lwpolyline(pts, close=True, dxfattribs={"layer": "SUON"})
+        return d, e
+
+    d_ref, e_ref = _doc_with_pts([(0.0, 0.0, 0.0, 0.0, 0.25), (100.0, 0.0, 0.0, 0.0, 0.0), (100.0, 80.0, 0.0, 0.0, 0.0), (0.0, 80.0, 0.0, 0.0, 0.0)])
+    d_cyc, e_cyc = _doc_with_pts([(100.0, 0.0, 0.0, 0.0, 0.0), (100.0, 80.0, 0.0, 0.0, 0.0), (0.0, 80.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0, 0.25)])
+    d_flip, e_flip = _doc_with_pts([(0.0, 0.0, 0.0, 0.0, -0.25), (100.0, 0.0, 0.0, 0.0, 0.0), (100.0, 80.0, 0.0, 0.0, 0.0), (0.0, 80.0, 0.0, 0.0, 0.0)])
+    d_rev, e_rev = _doc_with_pts([(0.0, 0.0, 0.0, 0.0, 0.25), (0.0, 80.0, 0.0, 0.0, 0.0), (100.0, 80.0, 0.0, 0.0, 0.0), (100.0, 0.0, 0.0, 0.0, 0.0)])
+
+    assert compute_geometry_fingerprint(e_ref) == compute_geometry_fingerprint(e_cyc)
+    assert compute_geometry_fingerprint(e_ref) != compute_geometry_fingerprint(e_flip)
+    assert compute_geometry_fingerprint(e_ref) != compute_geometry_fingerprint(e_rev)
+
+    rec_flip = reconcile_native_dxf_docs(
+        d_ref, d_flip, fab_layers={"SUON"}, expected_dim_delta=0,
+        source_dxf_sha256="s" * 64, dwg_input_sha256="a" * 64, output_dxf_sha256="b" * 64,
+    )
+    assert rec_flip["status"] == "FAILED"
+    assert rec_flip["ordered_signed_bulge_verified"] is False
+
+    rec_rev = reconcile_native_dxf_docs(
+        d_ref, d_rev, fab_layers={"SUON"}, expected_dim_delta=0,
+        source_dxf_sha256="s" * 64, dwg_input_sha256="a" * 64, output_dxf_sha256="b" * 64,
+    )
+    assert rec_rev["status"] == "FAILED"
+    assert rec_rev["ordered_signed_bulge_verified"] is False
+
+    bad_rec = {
+        "primary_dwg_sha256_before": "a" * 64,
+        "primary_dwg_sha256_after": "a" * 64,
+        "input_sha256": "a" * 64,
+        "input_sha256_after": "a" * 64,
+        "read_only_mask_used": False,
+        "input_immutable": True,
+        "input_mutation_status": "INPUT_IMMUTABLE_VERIFIED",
+        "exit_code": 0,
+        "output_sha256": "b" * 64,
+        "reconciliation": {
+            "status": "VERIFIED",
+            "fab_contours_reconciled": True,
+            "ordered_signed_bulge_verified": False,
+            "dwg_input_sha256": "a" * 64,
+            "output_dxf_sha256": "b" * 64,
+            "source_dxf_sha256": "s" * 64,
+            "dim_delta": 0,
+            "distinct_from_audit_dxf": True,
+        },
+    }
+    assert _receipt_native_execution_ok(bad_rec, require_reconciliation=True) is False

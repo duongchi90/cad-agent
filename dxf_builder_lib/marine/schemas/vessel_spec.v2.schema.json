@@ -25,7 +25,11 @@
   ],
   "properties": {
     "schema_version": { "const": "2.0.0" },
-    "vessel_id": { "type": "string", "minLength": 1 },
+    "vessel_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+      "not": { "pattern": "\\.\\." }
+    },
     "spec_version": { "type": "string", "minLength": 1 },
     "handover_status": { "enum": ["PARTIAL", "VERIFIED_COMPLETE"] },
     "governance": {
@@ -81,9 +85,27 @@
             }
           }
         },
-        "longitudinal_girders": { "type": "array" },
+        "longitudinal_girders": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "drawing_label": { "type": "string", "minLength": 1, "maxLength": 24 }
+            }
+          }
+        },
         "datum_longitudinal_members": { "type": "array" },
-        "side_stringers": { "type": "array" },
+        "side_stringers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "drawing_label": { "type": "string", "minLength": 1, "maxLength": 24 },
+              "scantling_source_status": { "type": "string", "minLength": 1, "maxLength": 80 },
+              "profile_callout": { "type": "string", "minLength": 1, "maxLength": 80 }
+            }
+          }
+        },
         "bulkheads": { "type": "array" },
         "pilot_stations": { "type": "array", "items": { "type": "integer" } },
         "source_witness_layers": { "type": "array", "items": { "type": "string" } },
@@ -100,7 +122,24 @@
             "bulkhead_height_mm": { "type": "number", "exclusiveMinimum": 0 },
             "strip_cd_height_mm": { "type": "number", "exclusiveMinimum": 0 },
             "strip_sm_height_mm": { "type": "number", "exclusiveMinimum": 0 },
-            "edge_clearance_mm": { "type": "number", "exclusiveMinimum": 0 }
+            "edge_clearance_mm": { "type": "number", "exclusiveMinimum": 0 },
+            "station_separator": { "type": "string", "maxLength": 4 },
+            "single_sn_index_one": { "type": "boolean" },
+            "single_dn_index_one": { "type": "boolean" },
+            "girder_label_prefix": { "type": "string", "maxLength": 16 },
+            "strip_label_mode": { "enum": ["INTERIOR", "OUTSIDE_WITH_LEADER"] },
+            "orientation_arrow": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "arm_len_mm": { "type": "number", "exclusiveMinimum": 0 },
+                "bulkhead_arm_len_mm": { "type": "number", "exclusiveMinimum": 0 },
+                "strip_arm_len_mm": { "type": "number", "exclusiveMinimum": 0 },
+                "min_arm_len_mm": { "type": "number", "exclusiveMinimum": 0 },
+                "gap_mm": { "type": "number", "minimum": 0 },
+                "color": { "type": "integer", "minimum": 1, "maximum": 255 }
+              }
+            }
           }
         },
         "zoom_views": {
@@ -128,7 +167,11 @@
         "execution_mode": { "enum": ["BLIND_BENCHMARK", "PRODUCTION_WITH_REF"] },
         "style_reference_policy": { "enum": ["PRESENTATION_ONLY", "GEOMETRY_AND_STYLE"] },
         "answer_layer_policy": { "enum": ["LOCKED_UNTIL_HASH", "APPROVED_REF_ONLY"] },
-        "cross_vessel_geometry_policy": { "enum": ["FORBIDDEN", "PROFILE_APPROVED"] }
+        "cross_vessel_geometry_policy": { "enum": ["FORBIDDEN", "PROFILE_APPROVED"] },
+        "sealed_answer_layers": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
       }
     },
     "gap_registry": {

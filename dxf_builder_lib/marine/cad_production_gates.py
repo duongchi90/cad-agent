@@ -391,26 +391,43 @@ def verify_concave_notches(
     }
 
 
+def _canonical_lwpolyline_xyb(
+    entity: Any,
+    *,
+    coord_ndigits: int = 2,
+    bulge_ndigits: int = 5,
+) -> tuple[tuple[float, float, float], ...]:
+    """Return cyclic-canonical (x, y, bulge) tuple preserving vertex order and signed bulges."""
+    raw = [(float(x), float(y), float(b)) for x, y, b in entity.get_points("xyb")]
+    closed = bool(entity.closed)
+    if closed and len(raw) >= 2 and math.hypot(raw[-1][0] - raw[0][0], raw[-1][1] - raw[0][1]) <= 1e-6:
+        raw.pop()
+    q = [
+        (
+            round(px, coord_ndigits) + 0.0,
+            round(py, coord_ndigits) + 0.0,
+            round(pb, bulge_ndigits) + 0.0,
+        )
+        for px, py, pb in raw
+    ]
+    if closed and len(q) > 1:
+        min_idx = min(range(len(q)), key=lambda i: q[i:] + q[:i])
+        q = q[min_idx:] + q[:min_idx]
+    return tuple(q)
+
+
 def compute_geometry_fingerprint(entity: Any) -> str:
-    """Return deterministic 16-hex SHA-256 fingerprint independent of mutable CAD handles."""
+    """Return deterministic 16-hex SHA-256 fingerprint preserving vertex order & signed bulges."""
     dt = entity.dxftype()
     layer = str(entity.dxf.get("layer", ""))
     payload: list[Any] = [dt, layer]
     if dt == "LWPOLYLINE":
-        pts = list(entity.get_points("xy"))
-        if pts:
-            xs = [float(p[0]) for p in pts]
-            ys = [float(p[1]) for p in pts]
-            payload.extend([
-                bool(entity.closed),
-                len(pts),
-                round(min(xs), 1),
-                round(min(ys), 1),
-                round(max(xs), 1),
-                round(max(ys), 1),
-                round(sum(xs) / len(xs), 1),
-                round(sum(ys) / len(ys), 1),
-            ])
+        q_xyb = _canonical_lwpolyline_xyb(entity, coord_ndigits=1, bulge_ndigits=4)
+        payload.extend([
+            bool(entity.closed),
+            len(q_xyb),
+            [list(t) for t in q_xyb],
+        ])
     elif dt == "LINE":
         p0 = (round(float(entity.dxf.start.x), 1), round(float(entity.dxf.start.y), 1))
         p1 = (round(float(entity.dxf.end.x), 1), round(float(entity.dxf.end.y), 1))
@@ -495,15 +512,21 @@ def assert_no_source_path_alias(
 def _extract_fab_contour_items(
     doc: ezdxf.document.Drawing,
     fab_layers: set[str],
-) -> list[tuple[str, str, bool, list[tuple[float, float]]]]:
-    items: list[tuple[str, str, bool, list[tuple[float, float]]]] = []
+) -> list[tuple[str, str, bool, list[tuple[float, float, float]]]]:
+    items: list[tuple[str, str, bool, list[tuple[float, float, float]]]] = []
     for ent in doc.modelspace().query("LWPOLYLINE"):
         layer = str(ent.dxf.get("layer", ""))
         if fab_layers and layer not in fab_layers:
             continue
-        fp = compute_geometry_fingerprint(ent)
-        pts = [(float(x), float(y)) for x, y in ent.get_points("xy")]
-        items.append((fp, layer, bool(ent.closed), pts))
+        closed = bool(ent.closed)
+        raw_xyb = [(float(x), float(y), float(b)) for x, y, b in ent.get_points("xyb")]
+        if closed and len(raw_xyb) >= 2 and math.hypot(raw_xyb[-1][0] - raw_xyb[0][0], raw_xyb[-1][1] - raw_xyb[0][1]) <= 1e-6:
+            raw_xyb.pop()
+        canon_xyb = _canonical_lwpolyline_xyb(ent, coord_ndigits=2, bulge_ndigits=5)
+        digest = hashlib.sha256(
+            json.dumps([layer, closed, [list(t) for t in canon_xyb]], separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        items.append((digest, layer, closed, raw_xyb))
     return items
 
 
@@ -519,8 +542,9 @@ def reconcile_native_dxf_docs(
     peer_audit_output_sha256: str | None = None,
     require_distinct_from_audit: bool = False,
     coord_tol_mm: float = 0.02,
+    bulge_tol: float = 1e-4,
 ) -> dict[str, Any]:
-    """Independently reconcile candidate DXF contours & DIMENSION delta against native DXFOUT."""
+    """Independently reconcile candidate DXF ordered signed-bulge contours & DIMENSION delta against native DXFOUT."""
     fab_set = set(fab_layers)
     cand_items = _extract_fab_contour_items(candidate_doc, fab_set)
     tgt_items = _extract_fab_contour_items(target_doc, fab_set)
@@ -532,29 +556,51 @@ def reconcile_native_dxf_docs(
         "\n".join(sorted(it[0] for it in tgt_items)).encode("utf-8")
     ).hexdigest()
 
-    tgt_by_fp: dict[str, list[int]] = collections.defaultdict(list)
+    tgt_by_digest: dict[str, list[int]] = collections.defaultdict(list)
     for ti, item in enumerate(tgt_items):
-        tgt_by_fp[item[0]].append(ti)
+        tgt_by_digest[item[0]].append(ti)
 
     used_tgt: set[int] = set()
-    unmatched_cand: list[tuple[str, str, bool, list[tuple[float, float]]]] = []
+    unmatched_cand: list[tuple[str, str, bool, list[tuple[float, float, float]]]] = []
     for item in cand_items:
-        bucket = tgt_by_fp.get(item[0])
+        bucket = tgt_by_digest.get(item[0])
         if bucket:
             used_tgt.add(bucket.pop())
         else:
             unmatched_cand.append(item)
 
+    def _ordered_xyb_match(
+        c_xyb: list[tuple[float, float, float]],
+        t_xyb: list[tuple[float, float, float]],
+        closed: bool,
+    ) -> bool:
+        n = len(c_xyb)
+        if n != len(t_xyb):
+            return False
+        if n == 0:
+            return True
+        shifts = range(n) if closed else (0,)
+        for sh in shifts:
+            ok_shift = True
+            for k in range(n):
+                ca = c_xyb[k]
+                tb = t_xyb[(k + sh) % n]
+                if abs(ca[0] - tb[0]) + abs(ca[1] - tb[1]) > coord_tol_mm or abs(ca[2] - tb[2]) > bulge_tol:
+                    ok_shift = False
+                    break
+            if ok_shift:
+                return True
+        return False
+
     rem_tgt = [i for i in range(len(tgt_items)) if i not in used_tgt]
     still_unmatched = 0
-    for _, c_lay, c_closed, c_pts in unmatched_cand:
+    for _, c_lay, c_closed, c_xyb in unmatched_cand:
         matched_idx: int | None = None
         for r_pos, ti in enumerate(rem_tgt):
-            _, t_lay, t_closed, t_pts = tgt_items[ti]
-            if t_lay != c_lay or t_closed != c_closed or len(t_pts) != len(c_pts):
+            _, t_lay, t_closed, t_xyb = tgt_items[ti]
+            if t_lay != c_lay or t_closed != c_closed or len(t_xyb) != len(c_xyb):
                 continue
-            max_err = max((abs(a[0] - b[0]) + abs(a[1] - b[1]) for a, b in zip(c_pts, t_pts)), default=0.0)
-            if max_err <= coord_tol_mm:
+            if _ordered_xyb_match(c_xyb, t_xyb, c_closed):
                 matched_idx = r_pos
                 break
         if matched_idx is not None:
@@ -585,6 +631,7 @@ def reconcile_native_dxf_docs(
         "target_fab_count": len(tgt_items),
         "unmatched_fab_count": unmatched_count,
         "fab_contours_reconciled": contours_ok,
+        "ordered_signed_bulge_verified": contours_ok,
         "candidate_fab_fp_digest": cand_fp_digest,
         "target_fab_fp_digest": tgt_fp_digest,
         "candidate_dim_count": cand_dim_count,
@@ -616,6 +663,8 @@ def _receipt_native_execution_ok(
     if not isinstance(rec, dict) or rec.get("status") != "VERIFIED":
         return False
     if rec.get("fab_contours_reconciled") is not True:
+        return False
+    if rec.get("ordered_signed_bulge_verified") is not True:
         return False
     if rec.get("dwg_input_sha256") != receipt.get("input_sha256"):
         return False

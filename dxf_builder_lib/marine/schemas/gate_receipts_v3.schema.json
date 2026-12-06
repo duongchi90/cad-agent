@@ -3,21 +3,45 @@
   "$id": "gate_receipts_v3.schema.json",
   "title": "Marine CAD V3 Gate Receipts (G00A, G00B, G14, G15)",
   "type": "object",
+  "oneOf": [
+    { "$ref": "#/$defs/G00A_INTAKE_AND_SOURCE_HASH" },
+    { "$ref": "#/$defs/G00B_DESIGN_INVENTORY_COVERAGE" },
+    { "$ref": "#/$defs/G14_CROSS_ZONE_3D_CONSISTENCY" },
+    { "$ref": "#/$defs/G15_ARTIFACT_SET_COHERENCE" }
+  ],
   "$defs": {
     "G00A_INTAKE_AND_SOURCE_HASH": {
       "type": "object",
+      "not": { "required": ["gate"] },
       "required": ["run_id", "vessel_id", "execution_mode", "files", "missing_files"],
       "properties": {
         "run_id": { "type": "string", "minLength": 1 },
+        "vessel_id": { "type": "string", "minLength": 1 },
+        "execution_mode": { "enum": ["BLIND_BENCHMARK", "PRODUCTION_WITH_REF"] },
+        "missing_files": { "type": "array", "items": { "type": "string" } },
         "files": {
           "type": "array",
           "items": {
             "type": "object",
-            "required": ["name", "path", "bytes", "sha256", "protection_status"],
+            "required": [
+              "name",
+              "path",
+              "bytes",
+              "sha256",
+              "protection_status",
+              "os_read_only_flag",
+              "immutability_verified"
+            ],
             "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "path": { "type": "string", "minLength": 1 },
+              "bytes": { "type": "integer", "minimum": 0 },
+              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
               "protection_status": {
                 "enum": ["BASELINE_HASH_CAPTURED_UNVERIFIED", "IMMUTABILITY_VERIFIED_POST_RUN"]
-              }
+              },
+              "os_read_only_flag": { "type": "boolean" },
+              "immutability_verified": { "type": "boolean" }
             }
           }
         }
@@ -38,7 +62,16 @@
         "MISSING_REQUIRED_STATIONS"
       ],
       "properties": {
-        "status": { "enum": ["PASS", "FAIL"] }
+        "gate": { "const": "G00B_DESIGN_INVENTORY_COVERAGE" },
+        "run_id": { "type": "string", "minLength": 1 },
+        "status": { "enum": ["PASS", "FAIL"] },
+        "station_count": { "type": "integer", "minimum": 0 },
+        "PRESENT_IN_DESIGN_AND_IN_SPEC": { "type": "array" },
+        "PRESENT_IN_DESIGN_MISSING_FROM_SPEC": { "type": "array" },
+        "PRESENT_IN_SPEC_NOT_FOUND_IN_DESIGN": { "type": "array" },
+        "AMBIGUOUS_SOURCE": { "type": "array" },
+        "VALUE_MISMATCHES": { "type": "array" },
+        "MISSING_REQUIRED_STATIONS": { "type": "array" }
       }
     },
     "G14_CROSS_ZONE_3D_CONSISTENCY": {
@@ -46,19 +79,38 @@
       "required": ["gate", "run_id", "status", "checks_performed", "mismatch_count", "mismatches"],
       "properties": {
         "gate": { "const": "G14_CROSS_ZONE_3D_CONSISTENCY" },
+        "run_id": { "type": "string", "minLength": 1 },
         "status": { "enum": ["PASS", "FAIL"] },
-        "mismatch_count": { "type": "integer", "minimum": 0 }
+        "checks_performed": { "type": "integer", "minimum": 0 },
+        "mismatch_count": { "type": "integer", "minimum": 0 },
+        "mismatches": { "type": "array" }
       }
     },
     "G15_ARTIFACT_SET_COHERENCE": {
       "type": "object",
-      "required": ["gate", "run_id", "status", "coherence_verdict", "checked_artifacts", "artifact_sha256_map", "checked_nested_files_count", "stale_count", "stale_items"],
+      "required": [
+        "gate",
+        "run_id",
+        "status",
+        "coherence_verdict",
+        "checked_artifacts",
+        "artifact_sha256_map",
+        "checked_nested_files_count",
+        "stale_count",
+        "stale_items"
+      ],
       "properties": {
         "gate": { "const": "G15_ARTIFACT_SET_COHERENCE" },
+        "run_id": { "type": "string", "minLength": 1 },
         "status": { "enum": ["PASS", "FAIL"] },
         "coherence_verdict": { "enum": ["COHERENT", "STALE_ARTIFACT_SET"] },
+        "checked_artifacts": { "type": "array", "items": { "type": "string" } },
         "artifact_sha256_map": { "type": "object" },
-        "checked_nested_files_count": { "type": "integer", "minimum": 0 }
+        "checked_nested_files_count": { "type": "integer", "minimum": 0 },
+        "stale_count": { "type": "integer", "minimum": 0 },
+        "stale_items": { "type": "array" },
+        "required_artifacts": { "type": "array", "items": { "type": "string" } },
+        "missing_required_artifacts": { "type": "array", "items": { "type": "string" } }
       }
     }
   }

@@ -164,3 +164,36 @@ def test_g00b_rejects_value_mismatch_phantom_member_phantom_witness_and_missing_
     }
     r3 = check_design_inventory_coverage(inv, clean_spec, run_id="RUN_NEG")
     assert r3["status"] == "PASS"
+
+
+def test_sec_p1_2_and_sec_p1_3_intake_alias_duplicates_and_forbidden_layers(tmp_path: Path) -> None:
+    import ezdxf
+    import pytest
+    from dxf_builder_lib.marine.design_inventory import run_intake_manifest, scan_design_inventory
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    aliased_src = out_dir / "source_inside_out.dxf"
+    aliased_src.write_bytes(b"SRC")
+    with pytest.raises(ValueError, match="SOURCE_PATH_ALIAS_FORBIDDEN"):
+        run_intake_manifest("V1", [aliased_src], out_dir=out_dir, run_id="R1")
+
+    sub1 = tmp_path / "s1"
+    sub2 = tmp_path / "s2"
+    sub1.mkdir()
+    sub2.mkdir()
+    f1 = sub1 / "dup.dxf"
+    f2 = sub2 / "dup.dxf"
+    f1.write_bytes(b"ONE")
+    f2.write_bytes(b"TWO")
+    intake = run_intake_manifest("V1", [f1, f2], out_dir=tmp_path / "out2", run_id="R2")
+    assert intake["status"] == "FAIL"
+    assert "dup.dxf" in intake["duplicate_source_names"]
+    assert str(f1.resolve()) in intake["source_hashes_by_path"]
+    assert str(f2.resolve()) in intake["source_hashes_by_path"]
+
+    doc = ezdxf.new("AC1021")
+    with pytest.raises(ValueError, match="BLIND_ANSWER_LAYER_POLICY_VIOLATION"):
+        scan_design_inventory(doc=doc, text_scan_layers=("0",), forbidden_layers=("0", "ANH TRUNG"))
+    with pytest.raises(ValueError, match="BLIND_ANSWER_LAYER_POLICY_VIOLATION"):
+        scan_design_inventory(doc=doc, text_scan_layers=("DOTHI",), witness_layer_names=("ANH TRUNG",), forbidden_layers=("0", "ANH TRUNG"))

@@ -15,6 +15,8 @@ import collections
 import fnmatch
 import json
 import math
+import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -31,8 +33,10 @@ from .engineering_gates import (
     _extract_dim_mtext_info,
     _segment_hits_box,
     _text_entity_bbox,
+    contour_y_slices_max_diff,
     count_polygon_self_intersections,
     polygon_signed_area,
+    resample_contour_y_slices,
 )
 from .hull_loft import HullStationLoft
 from .marine_primitives import (
@@ -43,7 +47,54 @@ from .marine_primitives import (
     point_in_polygon,
     split_span_excluding_intervals,
 )
-from .vessel_spec import classify_spec_gaps, load_and_validate_vessel_spec
+from .vessel_spec import (
+    classify_spec_gaps,
+    get_forbidden_blind_layers,
+    load_and_validate_vessel_spec,
+    validate_safe_dxf_filename,
+    validate_safe_vessel_id,
+)
+
+# Normalized 9-vertex shipyard 2-axis orientation arrow matching engineer DXF conventions (+X, +Y).
+_ENGINEER_L_ARROW_UNIT: tuple[tuple[float, float], ...] = (
+    (-0.1264, 0.5104),
+    (0.0, 1.0),
+    (0.1304, 0.5162),
+    (0.0, 1.0),
+    (0.0, 0.0),
+    (1.0, 0.0),
+    (0.5104, 0.1264),
+    (1.0, 0.0),
+    (0.5162, -0.1304),
+)
+
+
+def _safe_out_file(out_dir: Path, filename: str) -> Path:
+    if not filename or ".." in filename or any(s in filename for s in ("/", "\\", ":")):
+        raise ValueError(f"UNSAFE_OUTPUT_FILENAME: {filename!r}")
+    out_root = out_dir.resolve()
+    target = out_dir / filename
+    if target.is_symlink():
+        raise ValueError(f"SYMLINK_WRITE_TARGET_FORBIDDEN: {target}")
+    resolved = target.resolve()
+    if resolved.parent != out_root:
+        raise ValueError(f"UNSAFE_OUTPUT_FILENAME: resolved path {resolved} escaped {out_root}")
+    return resolved
+
+
+def _atomic_write_text_no_symlink(path: Path, text: str) -> None:
+    if path.is_symlink():
+        raise ValueError(f"SYMLINK_WRITE_TARGET_FORBIDDEN: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
 
 
 @dataclass
@@ -242,6 +293,85 @@ def _simplify_collinear_ring(pts: Sequence[tuple[float, float]], eps: float = 0.
     return cur
 
 
+def _find_exterior_leader_placement(
+    poly: Sequence[tuple[float, float]],
+    text: str,
+    *,
+    preferred_h: float,
+    min_h: float,
+    edge_clearance_mm: float,
+    occupied_boxes: Sequence[tuple[float, float, float, float]],
+    avoid_x_lines: Sequence[float] = (),
+) -> tuple[float, float, float, float, tuple[float, float, float, float], tuple[float, float]] | None:
+    """Place TEXT cleanly outside `poly` with a leader point anchored on the top contour edge."""
+    ring = _simplify_collinear_ring(poly, eps=1e-4)
+    if len(ring) < 3 or not text.strip():
+        return None
+    xs = [p[0] for p in ring]
+    ys = [p[1] for p in ring]
+    px0, py0, px1, py1 = min(xs), min(ys), max(xs), max(ys)
+    bw, bh = px1 - px0, py1 - py0
+    if bw < 20.0 or bh < 6.0:
+        return None
+    edges = [(ring[i], ring[(i + 1) % len(ring)]) for i in range(len(ring))]
+    n_chars = len(text.strip())
+    local_occ = [
+        ob for ob in occupied_boxes
+        if ob[2] >= px0 - 600.0 and ob[0] <= px1 + 600.0 and ob[3] >= py0 - 200.0 and ob[1] <= py1 + 1600.0
+    ]
+
+    def _box_for(cx: float, cy: float, h: float, pad: float) -> tuple[float, float, float, float]:
+        w = max(0.55 * h, n_chars * 0.56 * h)
+        tot_h = 1.15 * h
+        return (cx - 0.5 * w - pad, cy - 0.5 * tot_h - pad, cx + 0.5 * w + pad, cy + 0.5 * tot_h + pad)
+
+    def _top_y_at_x(xq: float) -> float | None:
+        hits: list[float] = []
+        for (ax, ay), (bx, by) in edges:
+            if (ax <= xq < bx) or (bx <= xq < ax):
+                hits.append(ay + ((xq - ax) / (bx - ax)) * (by - ay))
+        return max(hits) if hits else None
+
+    def _fits_ext(cx: float, cy: float, h: float, pad: float) -> bool:
+        tb = _box_for(cx, cy, h, pad)
+        if tb[0] < px0 + 40.0 or tb[2] > px1 - 40.0:
+            return False
+        if tb[1] <= py1 + 170.0:
+            return False
+        for pt in ((cx, cy), (tb[0], tb[1]), (tb[2], tb[1]), (tb[2], tb[3]), (tb[0], tb[3])):
+            if point_in_polygon(pt, ring):
+                return False
+        for e0, e1 in edges:
+            if _segment_hits_box(e0, e1, tb, margin=0.0):
+                return False
+        for ob in local_occ:
+            if min(tb[2], ob[2]) - max(tb[0], ob[0]) > 1.0 and min(tb[3], ob[3]) - max(tb[1], ob[1]) > 1.0:
+                return False
+        return True
+
+    h_cands = [float(preferred_h)]
+    if float(preferred_h) > float(min_h) + 1.0:
+        h_cands.append(max(float(min_h), 0.75 * float(preferred_h)))
+        h_cands.append(float(min_h))
+    pad = max(2.0, float(edge_clearance_mm))
+    for fx in (0.50, 0.42, 0.58, 0.34, 0.66, 0.25, 0.75, 0.16, 0.84, 0.08, 0.92):
+        ax = px0 + fx * bw
+        ay = _top_y_at_x(ax)
+        if ay is None:
+            continue
+        for h_try in h_cands:
+            for dy in (320.0, 480.0, 680.0, 920.0, 1180.0):
+                for dx in (0.0, -320.0, 320.0, -680.0, 680.0):
+                    cx = ax + dx
+                    cy = ay + dy + 0.575 * h_try
+                    tb_strict = _box_for(cx, cy, h_try, pad)
+                    if avoid_x_lines and any(tb_strict[0] <= ax_ln <= tb_strict[2] for ax_ln in avoid_x_lines):
+                        continue
+                    if _fits_ext(cx, cy, h_try, pad):
+                        return (cx, cy, 0.0, h_try, _box_for(cx, cy, h_try, 0.0), (ax, ay))
+    return None
+
+
 def _canonical_dn_shape_signature(
     poly: Sequence[tuple[float, float]],
     thk_tag: str,
@@ -338,6 +468,11 @@ def _find_interior_label_placement(
     edge_boxes = [(min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])) for a, b in edges]
     mid_bx, mid_by = 0.5 * (px0 + px1), 0.5 * (py0 + py1)
     n_chars = len(text.strip())
+    local_occ = [
+        ob for ob in occupied_boxes
+        if ob[2] >= px0 - 5.0 and ob[0] <= px1 + 5.0 and ob[3] >= py0 - 5.0 and ob[1] <= py1 + 5.0
+    ]
+    local_avoid_x = [float(ax_ln) for ax_ln in avoid_x_lines if px0 + 2.0 < float(ax_ln) < px1 - 2.0]
 
     def _box_for(cx: float, cy: float, h: float, rot_deg: float, pad: float) -> tuple[float, float, float, float]:
         w = max(0.55 * h, n_chars * 0.56 * h)
@@ -352,6 +487,12 @@ def _find_interior_label_placement(
         cb = _box_for(cx, cy, h, rot_deg, pad)
         if cb[0] <= px0 or cb[2] >= px1 or cb[1] <= py0 or cb[3] >= py1:
             return False
+        lbox = _box_for(cx, cy, h, rot_deg, 2.0)
+        if local_avoid_x and any(lbox[0] - 2.0 <= ax_ln <= lbox[2] + 2.0 for ax_ln in local_avoid_x):
+            return False
+        for ob in local_occ:
+            if min(lbox[2], ob[2]) - max(lbox[0], ob[0]) > 1.0 and min(lbox[3], ob[3]) - max(lbox[1], ob[1]) > 1.0:
+                return False
         pts_chk = (
             (cx, cy),
             (cb[0], cb[1]),
@@ -368,10 +509,6 @@ def _find_interior_label_placement(
             if eb[2] < cx0 or eb[0] > cx1 or eb[3] < cy0 or eb[1] > cy1:
                 continue
             if _segment_hits_box(e0, e1, cb, margin=0.0):
-                return False
-        lbox = _box_for(cx, cy, h, rot_deg, 2.0)
-        for ob in occupied_boxes:
-            if min(lbox[2], ob[2]) - max(lbox[0], ob[0]) > 1.0 and min(lbox[3], ob[3]) - max(lbox[1], ob[1]) > 1.0:
                 return False
         return True
 
@@ -456,6 +593,175 @@ def _find_interior_label_placement(
     return None
 
 
+def _find_interior_arrow_placement(
+    poly: Sequence[tuple[float, float]],
+    label_box: tuple[float, float, float, float] | None,
+    *,
+    preferred_arm: float,
+    min_arm: float,
+    gap_mm: float,
+    edge_clearance_mm: float,
+    occupied_boxes: Sequence[tuple[float, float, float, float]],
+    prefer_vertical: bool = False,
+) -> tuple[float, float, float, tuple[float, float, float, float]] | None:
+    """Place a 9-vertex +X/+Y L-arrow strictly inside `poly` beside `label_box` without overlaps."""
+    ring = _simplify_collinear_ring(poly, eps=1e-4)
+    if len(ring) < 3:
+        return None
+    xs = [p[0] for p in ring]
+    ys = [p[1] for p in ring]
+    px0, py0, px1, py1 = min(xs), min(ys), max(xs), max(ys)
+    bw, bh = px1 - px0, py1 - py0
+    if bw < 6.0 or bh < 6.0:
+        return None
+    edges = [(ring[i], ring[(i + 1) % len(ring)]) for i in range(len(ring))]
+    edge_boxes = [(min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])) for a, b in edges]
+    mid_bx, mid_by = 0.5 * (px0 + px1), 0.5 * (py0 + py1)
+    local_occ = [
+        ob for ob in occupied_boxes
+        if ob[2] >= px0 - 5.0 and ob[0] <= px1 + 5.0 and ob[3] >= py0 - 5.0 and ob[1] <= py1 + 5.0
+    ]
+
+    def _arrow_box(ox_a: float, oy_a: float, arm: float, pad: float) -> tuple[float, float, float, float]:
+        return (
+            ox_a - 0.135 * arm - pad,
+            oy_a - 0.135 * arm - pad,
+            ox_a + 1.01 * arm + pad,
+            oy_a + 1.01 * arm + pad,
+        )
+
+    def _fits(ox_a: float, oy_a: float, arm: float, pad: float) -> bool:
+        ab = _arrow_box(ox_a, oy_a, arm, pad)
+        if ab[0] <= px0 or ab[2] >= px1 or ab[1] <= py0 or ab[3] >= py1:
+            return False
+        occ_ab = _arrow_box(ox_a, oy_a, arm, 2.0)
+        for ob in local_occ:
+            if min(occ_ab[2], ob[2]) - max(occ_ab[0], ob[0]) > 1.0 and min(occ_ab[3], ob[3]) - max(occ_ab[1], ob[1]) > 1.0:
+                return False
+        bbox_pts = (
+            (ox_a + 0.45 * arm, oy_a + 0.45 * arm),
+            (ab[0], ab[1]),
+            (ab[2], ab[1]),
+            (ab[2], ab[3]),
+            (ab[0], ab[3]),
+        )
+        for pt in bbox_pts:
+            if not point_in_polygon(pt, ring):
+                return False
+        ax0, ay0, ax1, ay1 = ab
+        for idx_e, (e0, e1) in enumerate(edges):
+            eb = edge_boxes[idx_e]
+            if eb[2] < ax0 or eb[0] > ax1 or eb[3] < ay0 or eb[1] > ay1:
+                continue
+            if _segment_hits_box(e0, e1, ab, margin=0.0):
+                return False
+        for ux, uy in _ENGINEER_L_ARROW_UNIT:
+            if not point_in_polygon((ox_a + ux * arm, oy_a + uy * arm), ring):
+                return False
+        return True
+
+    chord_centers_cache: list[tuple[float, float]] | None = None
+
+    def _get_chord_centers() -> list[tuple[float, float]]:
+        nonlocal chord_centers_cache
+        if chord_centers_cache is not None:
+            return chord_centers_cache
+        raw_cands: list[tuple[float, float, float]] = []
+        if bw > 10.0 * bh:
+            for fx in (0.50, 0.42, 0.58, 0.34, 0.66, 0.24, 0.76, 0.14, 0.86, 0.08, 0.92):
+                for cx_p, cy_p, sp in _scanline_interior_chords(ring, px0 + fx * bw, horizontal=False):
+                    raw_cands.append((cx_p, cy_p, sp))
+        else:
+            for fr in (0.50, 0.40, 0.60, 0.30, 0.70, 0.20, 0.80, 0.12, 0.88):
+                for cx_p, cy_p, sp in _scanline_interior_chords(ring, py0 + fr * bh, horizontal=True):
+                    raw_cands.append((cx_p, cy_p, sp))
+                for cx_p, cy_p, sp in _scanline_interior_chords(ring, px0 + fr * bw, horizontal=False):
+                    raw_cands.append((cx_p, cy_p, sp))
+        raw_cands.sort(key=lambda item: (item[2], -math.hypot(item[0] - mid_bx, item[1] - mid_by)), reverse=True)
+        centers: list[tuple[float, float]] = []
+        seen_c: set[tuple[int, int]] = set()
+        for cx_p, cy_p, _ in raw_cands:
+            kc = (int(round(cx_p / 20.0)), int(round(cy_p / 20.0)))
+            if kc not in seen_c and point_in_polygon((cx_p, cy_p), ring):
+                seen_c.add(kc)
+                centers.append((cx_p, cy_p))
+                if len(centers) >= 24:
+                    break
+        if point_in_polygon((mid_bx, mid_by), ring):
+            centers.append((mid_bx, mid_by))
+        chord_centers_cache = centers
+        return centers
+
+    passes = [
+        (float(preferred_arm), float(min_arm), float(edge_clearance_mm)),
+        (float(preferred_arm), min(10.0, float(min_arm)), 2.5),
+        (float(preferred_arm), 6.0, 1.5),
+        (max(6.0, float(min_arm)), 4.0, 0.8),
+    ]
+
+    def _label_cands_for_arm(arm: float) -> list[tuple[float, float]]:
+        if label_box is None:
+            return []
+        lx0, ly0, lx1, ly1 = label_box
+        lcx, lcy = 0.5 * (lx0 + lx1), 0.5 * (ly0 + ly1)
+        side_map = {
+            "above": (lcx - 0.45 * arm, ly1 + gap_mm + 0.14 * arm),
+            "below": (lcx - 0.45 * arm, ly0 - gap_mm - 1.02 * arm),
+            "right": (lx1 + gap_mm + 0.14 * arm, lcy - 0.45 * arm),
+            "left": (lx0 - gap_mm - 1.02 * arm, lcy - 0.45 * arm),
+        }
+        order = ("above", "below", "right", "left") if prefer_vertical else ("right", "left", "above", "below")
+        return [side_map[k] for k in order]
+
+    def _origin_cands_for_arm(arm: float) -> list[tuple[int, float, float]]:
+        out: list[tuple[int, float, float]] = [(1, ox_a, oy_a) for ox_a, oy_a in _label_cands_for_arm(arm)]
+        for cx_p, cy_p in _get_chord_centers():
+            out.append((0, cx_p - 0.45 * arm, cy_p - 0.45 * arm))
+        return out
+
+    for hi_a, lo_a, pad in passes:
+        lo_eff = min(lo_a, hi_a)
+        if label_box is not None:
+            best_lbl: tuple[tuple[int, float, float], tuple[float, float, float, tuple[float, float, float, float]]] | None = None
+            for ox_a, oy_a in _label_cands_for_arm(hi_a):
+                if _fits(ox_a, oy_a, hi_a, pad):
+                    dist_c = math.hypot((ox_a + 0.45 * hi_a - mid_bx) / max(bw, 1.0), (oy_a + 0.45 * hi_a - mid_by) / max(bh, 1.0))
+                    score = (1, round(hi_a, 1), -dist_c)
+                    if best_lbl is None or score > best_lbl[0]:
+                        best_lbl = (score, (ox_a, oy_a, hi_a, _arrow_box(ox_a, oy_a, hi_a, 0.0)))
+            if best_lbl is not None:
+                return best_lbl[1]
+        best: tuple[tuple[int, float, float], tuple[float, float, float, tuple[float, float, float, float]]] | None = None
+        probe_arms = (hi_a, 0.5 * (hi_a + lo_eff), lo_eff)
+        tested_pts: set[tuple[int, int, int]] = set()
+        for base_arm in probe_arms:
+            for near_lbl, ox_a, oy_a in _origin_cands_for_arm(base_arm):
+                tk = (near_lbl, int(round(ox_a / 4.0)), int(round(oy_a / 4.0)))
+                if tk in tested_pts:
+                    continue
+                tested_pts.add(tk)
+                if not _fits(ox_a, oy_a, lo_eff, pad):
+                    continue
+                if _fits(ox_a, oy_a, hi_a, pad):
+                    arm_ok = hi_a
+                else:
+                    a_lo, a_hi = lo_eff, hi_a
+                    for _ in range(9):
+                        m_a = 0.5 * (a_lo + a_hi)
+                        if _fits(ox_a, oy_a, m_a, pad):
+                            a_lo = m_a
+                        else:
+                            a_hi = m_a
+                    arm_ok = round(a_lo, 2)
+                dist_c = math.hypot((ox_a + 0.45 * arm_ok - mid_bx) / max(bw, 1.0), (oy_a + 0.45 * arm_ok - mid_by) / max(bh, 1.0))
+                score = (near_lbl, round(arm_ok, 1), -dist_c)
+                if best is None or score > best[0]:
+                    best = (score, (ox_a, oy_a, arm_ok, _arrow_box(ox_a, oy_a, arm_ok, 0.0)))
+        if best is not None:
+            return best[1]
+    return None
+
+
 def _emit_floor_bay(
     hull_port: Sequence[tuple[float, float]],
     xb0: float,
@@ -528,8 +834,14 @@ def build_fullship_1to1(
         if isinstance(g, dict) and g.get("gap_id") and (g.get("affected_parts") or [])
     ]
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    vessel_id = str(spec["vessel_id"])
+    out_dir_p = Path(out_dir)
+    if out_dir_p.is_symlink():
+        raise ValueError(f"SYMLINK_WRITE_DIR_FORBIDDEN: {out_dir_p}")
+    out_dir_p.mkdir(parents=True, exist_ok=True)
+    vessel_id = validate_safe_vessel_id(spec["vessel_id"])
+    dxf_name = validate_safe_dxf_filename(dxf_filename or f"{vessel_id.replace('.', '_')}_FULLSHIP_1TO1_BLIND.dxf")
+    dxf_path = _safe_out_file(out_dir_p, dxf_name)
+
     fcfg = spec["fullship_config"]
     pitch_mm = float(fcfg["pitch_mm"])
     regimes = list(fcfg["regimes"])
@@ -540,8 +852,13 @@ def build_fullship_1to1(
     dim_stations = set(int(s) for s in (layout_cfg.get("dim_stations") or []))
 
     prof_id = str(spec["presentation_profile"]["profile_id"])
-    prof = load_profile(prof_id)
+    prof = load_profile(prof_id, allow_external_profile_path=False)
     ly_cfg = _resolve_layers_from_profile(prof)
+    forbidden_layers = get_forbidden_blind_layers(spec, prof)
+    exec_cfg = spec.get("execution_mode_config") or {}
+    exec_mode = str(exec_cfg.get("execution_mode", "BLIND_BENCHMARK")).strip().upper()
+    answer_policy = str(exec_cfg.get("answer_layer_policy", "LOCKED_UNTIL_HASH")).strip().upper()
+    blind_locked = (exec_mode == "BLIND_BENCHMARK") or (answer_policy == "LOCKED_UNTIL_HASH")
 
     layer_defs: list[tuple[str, int, str]] = [
         (ly_cfg["fab_layer"], 7, "CONTINUOUS"),
@@ -577,12 +894,17 @@ def build_fullship_1to1(
         for gap_id in spec["_meta"].get("open_gap_ids") or ["GAP_UNSPECIFIED"]:
             witness_items_cfg.append({"item_id": f"WIT_{gap_id}", "open_gap_id": gap_id, "label": gap_id})
     witness_preview_layers = list(fcfg.get("source_witness_layers") or [])
+    for wl in witness_preview_layers:
+        if str(wl).strip().upper() in forbidden_layers:
+            raise ValueError(f"BLIND_ANSWER_LAYER_POLICY_VIOLATION: source_witness_layers includes sealed layer {wl!r}")
     witness_previews: list[dict[str, Any]] = []
-    if source_doc is not None and witness_preview_layers:
+    if source_doc is not None and witness_preview_layers and not blind_locked:
         src_msp = source_doc.modelspace()
         for wl in witness_preview_layers:
             polys: list[list[tuple[float, float]]] = []
-            for se in src_msp.query(f"LWPOLYLINE[layer=='{wl}']"):
+            for se in src_msp:
+                if se.dxftype() != "LWPOLYLINE" or str(se.dxf.get("layer", "")) != wl:
+                    continue
                 spts, _ = sample_lwpolyline_bulge_safe(se)
                 if len(spts) >= 2:
                     polys.append([(float(p[0]), float(p[1])) for p in spts])
@@ -680,7 +1002,7 @@ def build_fullship_1to1(
         sh = by1 - by0
         st_item["local_origin"] = (3200.0 - bx0, strip_cursor_y - by0)
         st_item["local_bbox"] = (3200.0, strip_cursor_y, 3200.0 + (bx1 - bx0), strip_cursor_y + sh)
-        strip_max_x = max(strip_max_x, 3200.0 + (bx1 - bx0) + 5200.0)
+        strip_max_x = max(strip_max_x, 3200.0 + (bx1 - bx0) + 7500.0)
         strip_cursor_y += sh + 4500.0
     z3b_w = strip_max_x
     z3b_h = max(8000.0, strip_cursor_y + 2400.0)
@@ -728,6 +1050,20 @@ def build_fullship_1to1(
     strip_cd_h = float(labeling_cfg.get("strip_cd_height_mm", 150.0))
     strip_sm_h = float(labeling_cfg.get("strip_sm_height_mm", 80.0))
     label_clearance_mm = float(labeling_cfg.get("edge_clearance_mm", 6.0))
+    station_sep = str(labeling_cfg.get("station_separator", ""))
+    single_sn_idx_one = bool(labeling_cfg.get("single_sn_index_one", False))
+    single_dn_idx_one = bool(labeling_cfg.get("single_dn_index_one", False))
+    girder_label_prefix = str(labeling_cfg.get("girder_label_prefix", ""))
+    strip_label_mode = str(labeling_cfg.get("strip_label_mode", "INTERIOR")).strip().upper() or "INTERIOR"
+    arrow_cfg = dict(labeling_cfg.get("orientation_arrow") or {})
+    arrow_outside_spec = bool((spec.get("plate_extraction") or {}).get("arrow_outside_contour", True))
+    arrow_enabled = bool(arrow_cfg.get("enabled", not arrow_outside_spec))
+    arrow_arm_3a = float(arrow_cfg.get("arm_len_mm", 50.0))
+    arrow_arm_3c = float(arrow_cfg.get("bulkhead_arm_len_mm", 90.0))
+    arrow_arm_3b = float(arrow_cfg.get("strip_arm_len_mm", 80.0))
+    arrow_min_arm = float(arrow_cfg.get("min_arm_len_mm", 16.0))
+    arrow_gap_mm = float(arrow_cfg.get("gap_mm", 18.0))
+    arrow_color = int(arrow_cfg.get("color", 7))
 
     all_girder_datum_xs = sorted({
         abs(float(g["x_mm"]))
@@ -768,10 +1104,29 @@ def build_fullship_1to1(
         auth_status = "REVIEW_WITH_GAPS" if on_hold else "PASS_WITH_SCOPE"
         rel_qty = 0 if on_hold else 2
         rec_idx = len(records)
+        if role == "LONGITUDINAL_GIRDER_1TO1":
+            m_face = "PORT_INBOARD_FACE"
+            a_dir = {"x_axis": "+X=MUI(FWD)", "y_axis": "+Y=BOONG"}
+        elif role == "SIDE_STRINGER_1TO1":
+            m_face = "TOP_FACE"
+            a_dir = {"x_axis": "+X=MUI(FWD)", "y_axis": "+Y=MAN(OUTBOARD)"}
+        else:
+            m_face = "AFT_FACE"
+            a_dir = {"x_axis": "+X=CL/PHAI", "y_axis": "+Y=BOONG"}
         rec = {
             "part_code": part_code,
             "drawing_label": part_code,
             "label_handle": "",
+            "label_placement_mode": "INTERIOR",
+            "leader_handle": "",
+            "arrow_handle": "",
+            "arrow_host_part": "",
+            "arrow_origin_xy": None,
+            "arrow_arm_mm": 0.0,
+            "arrow_dirs": ["+X", "+Y"] if arrow_enabled else [],
+            "arrow_direction": a_dir if arrow_enabled else {},
+            "marking_face": m_face,
+            "print_scale_visibility": {},
             "shape_group_id": "UNIQUE",
             "identical_group_count": 1,
             "panel": panel,
@@ -799,6 +1154,16 @@ def build_fullship_1to1(
             "part_code": part_code,
             "drawing_label": part_code,
             "label_handle": "",
+            "label_placement_mode": "INTERIOR",
+            "leader_handle": "",
+            "arrow_handle": "",
+            "arrow_host_part": "",
+            "arrow_origin_xy": None,
+            "arrow_arm_mm": 0.0,
+            "arrow_dirs": ["+X", "+Y"] if arrow_enabled else [],
+            "arrow_direction": a_dir if arrow_enabled else {},
+            "marking_face": m_face,
+            "print_scale_visibility": {},
             "shape_group_id": "UNIQUE",
             "identical_group_count": 1,
             "panel": panel,
@@ -842,6 +1207,11 @@ def build_fullship_1to1(
         "STATUS: REVIEW_ONLY | PARTIAL_WITH_OPEN_GAPS | MARINE=NOT_ADMITTED | CNC=HOLD",
         dxfattribs={"layer": ly_cfg["text_layer"], "color": 30, "height": 220.0, "style": ly_cfg["text_style"], "insert": (dx3d + 500.0, dy3d + z3d_h - 1500.0)},
     )
+    if arrow_enabled:
+        msp.add_text(
+            "CNC ARROW (+X,+Y) ON LAYER chu: 3A/3C +X=CL/PHAI +Y=BOONG | 3B +X=MUI(FWD) +Y=BOONG(SD)/MAN(SM)",
+            dxfattribs={"layer": ly_cfg["text_layer"], "color": arrow_color, "height": 150.0, "style": ly_cfg["text_style"], "insert": (dx3d + 500.0, dy3d + z3d_h - 2000.0)},
+        )
     for wi, witem in enumerate(witness_items_cfg):
         wx0 = dx3d + 600.0 + wi * 8500.0
         wy0 = dy3d + 1200.0
@@ -860,6 +1230,10 @@ def build_fullship_1to1(
             "part_code": wcode,
             "drawing_label": wcode,
             "label_handle": "",
+            "arrow_handle": "",
+            "arrow_origin_xy": None,
+            "arrow_arm_mm": 0.0,
+            "arrow_dirs": [],
             "shape_group_id": "WITNESS",
             "identical_group_count": 1,
             "panel": "3D_SUMMARY_AND_WITNESS",
@@ -886,6 +1260,10 @@ def build_fullship_1to1(
             "part_code": wcode,
             "drawing_label": wcode,
             "label_handle": "",
+            "arrow_handle": "",
+            "arrow_origin_xy": None,
+            "arrow_arm_mm": 0.0,
+            "arrow_dirs": [],
             "shape_group_id": "WITNESS",
             "identical_group_count": 1,
             "panel": "3D_SUMMARY_AND_WITNESS",
@@ -971,6 +1349,7 @@ def build_fullship_1to1(
             "bay_idx": 0,
             "base_label": str(cfg["code"]),
             "preferred_h": bh_label_h,
+            "preferred_arm_mm": arrow_arm_3c,
             "prefer_vertical": False,
             "avoid_x_lines": stiff_xs_w,
             "shape_sig": None,
@@ -1020,34 +1399,78 @@ def build_fullship_1to1(
         )
         w_xs = [p[0] for p in wpoly]
         w_ys = [p[1] for p in wpoly]
+        if cfg.get("drawing_label"):
+            strip_label = f"{cfg['drawing_label']}{item['suffix']}"
+        elif item["kind"] == "CD" and girder_label_prefix and str(cfg["code"]).upper().startswith("CD"):
+            strip_label = f"{girder_label_prefix}{str(cfg['code'])[2:]}{item['suffix']}"
+        else:
+            strip_label = pcode
+        bx0, by0, bx1, by1 = run["bbox"]
+        ticks = [
+            st_i
+            for st_i in run["station_ticks"]
+            if st_i in (run["station_start"], run["station_end"])
+            or ((st_i >= 140 or st_i <= 28) and st_i % 5 == 0)
+            or (st_i % 10 == 0)
+        ]
+        tick_xs_w = [tx + st_i * pitch_mm for st_i in ticks]
         pending_labels.append({
             "rec_idx": st_rec_idx,
             "poly": wpoly,
             "is_dn": False,
+            "is_sm": item["kind"] == "SM",
+            "z_mm": float(cfg.get("z_mm", 0.0)),
             "thk_tag": str(cfg.get("thk_tag", "s8")),
             "station_idx": int(run["station_start"]),
             "bay_idx": 0,
-            "base_label": pcode,
+            "base_label": strip_label,
             "preferred_h": strip_cd_h if item["kind"] == "CD" else strip_sm_h,
+            "preferred_arm_mm": arrow_arm_3b,
             "prefer_vertical": False,
-            "avoid_x_lines": (),
+            "avoid_x_lines": tick_xs_w,
             "shape_sig": None,
             "w_mm": round(max(w_xs) - min(w_xs), 2),
             "h_mm": round(max(w_ys) - min(w_ys), 2),
         })
-        bx0, by0, bx1, by1 = run["bbox"]
+        if item["kind"] == "SM":
+            ext_title = f"{strip_label}-{int(round(float(cfg.get('z_mm', 0.0))))}"
+        else:
+            ext_title = f"{strip_label} - {int(round(float(cfg.get('x_mm', 0.0))))}"
         msp.add_text(
-            f"{pcode} ST{run['station_start']}-{run['station_end']} L={int(round(run['length_mm']))}",
-            dxfattribs={"layer": ly_cfg["text_layer"], "color": 7, "height": 180.0, "style": ly_cfg["text_style"], "insert": (tx + bx0, ty + by1 + 420.0)},
+            ext_title,
+            dxfattribs={
+                "layer": ly_cfg["text_layer"],
+                "color": 6,
+                "height": 180.0,
+                "style": ly_cfg["text_style"],
+                "halign": 0,
+                "valign": 2,
+                "insert": (tx + bx1 + 2100.0, ty + 0.5 * (by0 + by1)),
+                "align_point": (tx + bx1 + 2100.0, ty + 0.5 * (by0 + by1)),
+            },
         )
-        # Station axis ticks cleanly spaced below bottom edge
-        ticks = [st_i for st_i in run["station_ticks"] if st_i % 20 == 0 or st_i in (run["station_start"], run["station_end"])]
+        # Engineer-style vertical station gridlines (red major frames, grey intermediate ticks)
         last_tick_x = -1e18
+        major_ticks = {run["station_start"], run["station_end"], 145, 150, 155}
         for st_i in ticks:
             sx = tx + st_i * pitch_mm
-            msp.add_lwpolyline([(sx, ty + by0 - 150.0), (sx, ty + by1 + 150.0)], close=False, dxfattribs={"layer": ly_cfg["datum_layer"], "color": 8, "linetype": "CENTER2"})
+            tick_col = 1 if (st_i in major_ticks or st_i % 20 == 0) else 8
+            msp.add_lwpolyline(
+                [(sx, ty + by0 - 150.0), (sx, ty + by1 + 150.0)],
+                close=False,
+                dxfattribs={"layer": ly_cfg["datum_layer"], "color": tick_col, "linetype": "CENTER2"},
+            )
             if sx - last_tick_x >= 1800.0:
-                msp.add_text(f"S{st_i}", dxfattribs={"layer": ly_cfg["text_layer"], "color": 8, "height": 120.0, "style": ly_cfg["text_style"], "insert": (sx + 80.0, ty + by0 - 520.0)})
+                msp.add_text(
+                    str(st_i),
+                    dxfattribs={
+                        "layer": ly_cfg["text_layer"],
+                        "color": 2 if tick_col == 1 else 8,
+                        "height": 120.0,
+                        "style": ly_cfg["text_style"],
+                        "insert": (sx + 60.0, ty + by0 - 520.0),
+                    },
+                )
                 last_tick_x = sx
         n_half = len(wpoly) // 2
         p_bot_aft = wpoly[0]
@@ -1126,8 +1549,9 @@ def build_fullship_1to1(
                         "thk_tag": thk_tag,
                         "station_idx": st_idx,
                         "bay_idx": 0,
-                        "base_label": f"{st_idx}FP",
+                        "base_label": f"{st_idx}{station_sep}FP",
                         "preferred_h": pref_label_h,
+                        "preferred_arm_mm": arrow_arm_3a,
                         "prefer_vertical": False,
                         "avoid_x_lines": (),
                         "shape_sig": None,
@@ -1181,13 +1605,16 @@ def build_fullship_1to1(
             x_wall = min(x_wall, -400.0)
 
         # Draw girder & inner-wall datum gridlines on CHUAN for clear engineer frame reference
+        st_datum_xs: list[float] = []
         for gx in all_girder_datum_xs:
             if gx < abs(x_wall) - 20.0:
+                st_datum_xs.append(ox - gx)
                 msp.add_lwpolyline(
                     [(ox - gx, oy + min(0.0, sec.y_min) - 120.0), (ox - gx, oy + y_deck + 120.0)],
                     close=False,
                     dxfattribs={"layer": ly_cfg["datum_layer"], "color": 8, "linetype": "CENTER2"},
                 )
+        st_datum_xs.append(ox + x_wall)
         msp.add_lwpolyline(
             [(ox + x_wall, oy + min(0.0, sec.y_min) - 120.0), (ox + x_wall, oy + y_deck + 120.0)],
             close=False,
@@ -1214,7 +1641,8 @@ def build_fullship_1to1(
                     material_face="MOULDED_OUTER",
                 )
                 station_dn_counts[st_idx] += 1
-                sig, sw_mm, sh_mm = _canonical_dn_shape_signature(bay_world, thk_tag, tol_mm=dn_match_tol_mm)
+                b_xs = [p[0] for p in bay_world]
+                b_ys = [p[1] for p in bay_world]
                 pending_labels.append({
                     "rec_idx": dn_rec_idx,
                     "poly": bay_world,
@@ -1222,13 +1650,14 @@ def build_fullship_1to1(
                     "thk_tag": thk_tag,
                     "station_idx": st_idx,
                     "bay_idx": bi + 1,
-                    "base_label": f"{st_idx}DN{bi+1}",
+                    "base_label": f"{st_idx}{station_sep}DN{bi + 1}",
                     "preferred_h": pref_label_h,
+                    "preferred_arm_mm": arrow_arm_3a,
                     "prefer_vertical": False,
-                    "avoid_x_lines": (),
-                    "shape_sig": sig,
-                    "w_mm": round(sw_mm, 2),
-                    "h_mm": round(sh_mm, 2),
+                    "avoid_x_lines": st_datum_xs,
+                    "shape_sig": None,
+                    "w_mm": round(max(b_xs) - min(b_xs), 2),
+                    "h_mm": round(max(b_ys) - min(b_ys), 2),
                 })
                 emitted_dn_polys.append(bay_world)
 
@@ -1265,7 +1694,7 @@ def build_fullship_1to1(
                     mh_world = [(ox + x, oy + y) for x, y in mh_local]
                     if _is_simple_valid_poly(mh_world):
                         pcode_mh = f"FR_{st_idx:03d}-SN1" if try_split is not None else f"FR_{st_idx:03d}-MH"
-                        lbl_mh = f"{st_idx}SN1" if try_split is not None else f"{st_idx}MH"
+                        lbl_mh = f"{st_idx}{station_sep}SN1" if try_split is not None else f"{st_idx}{station_sep}MH"
                         role_mh = "ER_OR_BOW_LOWER_KNEE" if try_split is not None else "BILGE_BRACKET_CONTOUR"
                         mh_rec_idx, _ = _add_fab_poly(mh_world, pcode_mh, "3A_FRAMES", thk_tag, thk_mm, role_mh, src_h, src_lay, material_face="MOULDED_OUTER")
                         mh_xs = [p[0] for p in mh_world]
@@ -1279,8 +1708,9 @@ def build_fullship_1to1(
                             "bay_idx": 0,
                             "base_label": lbl_mh,
                             "preferred_h": pref_label_h,
+                            "preferred_arm_mm": arrow_arm_3a,
                             "prefer_vertical": False,
-                            "avoid_x_lines": (),
+                            "avoid_x_lines": st_datum_xs,
                             "shape_sig": None,
                             "w_mm": round(max(mh_xs) - min(mh_xs), 2),
                             "h_mm": round(max(mh_ys) - min(mh_ys), 2),
@@ -1304,7 +1734,12 @@ def build_fullship_1to1(
                 if _is_simple_valid_poly(sn_world):
                     is_sn2 = used_split_y is not None and mh_emitted
                     pcode_sn = f"FR_{st_idx:03d}-SN2" if is_sn2 else f"FR_{st_idx:03d}-SN"
-                    lbl_sn = f"{st_idx}SN2" if is_sn2 else f"{st_idx}SN"
+                    if is_sn2:
+                        lbl_sn = f"{st_idx}{station_sep}SN2"
+                    elif single_sn_idx_one:
+                        lbl_sn = f"{st_idx}{station_sep}SN1"
+                    else:
+                        lbl_sn = f"{st_idx}{station_sep}SN"
                     sn_rec_idx, _ = _add_fab_poly(sn_world, pcode_sn, "3A_FRAMES", thk_tag, thk_mm, "SIDE_FRAME_CONTOUR", src_h, src_lay, material_face="MOULDED_OUTER")
                     sn_xs = [p[0] for p in sn_world]
                     sn_ys = [p[1] for p in sn_world]
@@ -1319,8 +1754,9 @@ def build_fullship_1to1(
                         "bay_idx": 0,
                         "base_label": lbl_sn,
                         "preferred_h": pref_label_h,
+                        "preferred_arm_mm": arrow_arm_3a,
                         "prefer_vertical": sn_h > sn_w * 1.1,
-                        "avoid_x_lines": (),
+                        "avoid_x_lines": st_datum_xs,
                         "shape_sig": None,
                         "w_mm": round(sn_w, 2),
                         "h_mm": round(sn_h, 2),
@@ -1344,10 +1780,11 @@ def build_fullship_1to1(
                     "thk_tag": thk_tag,
                     "station_idx": st_idx,
                     "bay_idx": 0,
-                    "base_label": f"{st_idx}BM",
+                    "base_label": f"{st_idx}{station_sep}BM",
                     "preferred_h": pref_label_h,
+                    "preferred_arm_mm": arrow_arm_3a,
                     "prefer_vertical": False,
-                    "avoid_x_lines": (),
+                    "avoid_x_lines": st_datum_xs,
                     "shape_sig": None,
                     "w_mm": round(max(bm_xs) - min(bm_xs), 2),
                     "h_mm": round(max(bm_ys) - min(bm_ys), 2),
@@ -1373,26 +1810,53 @@ def build_fullship_1to1(
                 _dim_v(emitted_bm_poly[1], emitted_bm_poly[2], (emitted_bm_poly[1][0] + 550.0, 0.5 * (emitted_bm_poly[1][1] + emitted_bm_poly[2][1])), "3A_FRAMES")
                 _dim_h(emitted_bm_poly[3], emitted_bm_poly[2], (0.5 * (emitted_bm_poly[3][0] + emitted_bm_poly[2][0]), emitted_bm_poly[2][1] + 420.0), "3A_FRAMES")
 
-    # Pass B: Identify identical DN shape groups, assign shared DN names, and emit interior TEXT labels
-    dn_sigs = [
-        item["shape_sig"]
-        for item in pending_labels
-        if item["is_dn"] and item["shape_sig"] is not None
-    ]
-    dn_sig_counts = collections.Counter(dn_sigs)
-    dn_sig_dims: dict[tuple[Any, ...], tuple[str, float, float]] = {}
-    for item in pending_labels:
-        sig = item["shape_sig"]
-        if item["is_dn"] and sig is not None and sig not in dn_sig_dims:
-            dn_sig_dims[sig] = (item["thk_tag"], item["w_mm"], item["h_mm"])
-    repeated_sigs = sorted(
-        (s for s, c in dn_sig_counts.items() if c >= 2),
-        key=lambda s: (-dn_sig_counts[s], dn_sig_dims[s][0], dn_sig_dims[s][1], dn_sig_dims[s][2], s),
-    )
-    group_id_by_sig = {
-        s: f"DN_STD_{gi + 1:02d}_{dn_sig_dims[s][0]}_{int(round(dn_sig_dims[s][1]))}x{int(round(dn_sig_dims[s][2]))}"
-        for gi, s in enumerate(repeated_sigs)
+    # Pass B: Identify identical DN curve-slice groups via complete-linkage clustering
+    dn_indices = [idx for idx, it in enumerate(pending_labels) if it["is_dn"]]
+    dn_profiles = {
+        idx: resample_contour_y_slices(pending_labels[idx]["poly"], n_slices=21)
+        for idx in dn_indices
     }
+    dn_indices_sorted = sorted(
+        dn_indices,
+        key=lambda idx: (
+            str(pending_labels[idx]["thk_tag"]),
+            round(dn_profiles[idx][0], 2),
+            round(dn_profiles[idx][1], 2),
+            int(pending_labels[idx]["station_idx"]),
+            int(pending_labels[idx]["bay_idx"]),
+        ),
+    )
+    dn_clusters: list[tuple[str, list[int]]] = []
+    for idx in dn_indices_sorted:
+        thk_t = str(pending_labels[idx]["thk_tag"])
+        prof = dn_profiles[idx]
+        placed_cluster = False
+        for c_thk, members in dn_clusters:
+            if c_thk != thk_t:
+                continue
+            if all(contour_y_slices_max_diff(prof, dn_profiles[m]) <= dn_match_tol_mm for m in members):
+                members.append(idx)
+                placed_cluster = True
+                break
+        if not placed_cluster:
+            dn_clusters.append((thk_t, [idx]))
+
+    multi_clusters = sorted(
+        [members for _, members in dn_clusters if len(members) >= 2],
+        key=lambda ms: (
+            -len(ms),
+            str(pending_labels[ms[0]]["thk_tag"]),
+            float(pending_labels[ms[0]]["w_mm"]),
+            float(pending_labels[ms[0]]["h_mm"]),
+            int(pending_labels[ms[0]]["station_idx"]),
+        ),
+    )
+    dn_cluster_info: dict[int, tuple[str, int]] = {}
+    for gi, members in enumerate(multi_clusters, start=1):
+        rep = pending_labels[members[0]]
+        gid = f"DN_STD_{gi:02d}_{rep['thk_tag']}_{int(round(rep['w_mm']))}x{int(round(rep['h_mm']))}"
+        for m in members:
+            dn_cluster_info[m] = (gid, len(members))
 
     occupied_boxes: list[tuple[float, float, float, float]] = []
     if labeling_enabled:
@@ -1408,24 +1872,27 @@ def build_fullship_1to1(
                     occupied_boxes.append(dtb[:4])
 
     labeled_part_count = 0
+    arrow_marked_part_count = 0
     shared_dn_instance_count = 0
     dim_by_idx: dict[int, tuple[float, float]] = {}
-    for item in pending_labels:
+    for p_idx, item in enumerate(pending_labels):
         rec_idx = int(item["rec_idx"])
         dim_by_idx[rec_idx] = (float(item["w_mm"]), float(item["h_mm"]))
         st_idx = int(item["station_idx"])
         bay_idx = int(item["bay_idx"])
         if item["is_dn"]:
-            sig = item["shape_sig"]
-            cnt = int(dn_sig_counts.get(sig, 1)) if sig is not None else 1
-            if cnt >= 2 and sig in group_id_by_sig:
+            c_info = dn_cluster_info.get(p_idx)
+            if c_info is not None:
+                sg_id, grp_cnt = c_info
                 lbl_txt = shared_dn_label
-                sg_id = group_id_by_sig[sig]
                 shared_dn_instance_count += 1
             else:
-                lbl_txt = f"{st_idx}DN" if station_dn_counts[st_idx] <= 1 else f"{st_idx}DN{bay_idx}"
+                if station_dn_counts[st_idx] <= 1:
+                    lbl_txt = f"{st_idx}{station_sep}DN1" if single_dn_idx_one else f"{st_idx}{station_sep}DN"
+                else:
+                    lbl_txt = f"{st_idx}{station_sep}DN{bay_idx}"
                 sg_id = "UNIQUE"
-            grp_cnt = cnt
+                grp_cnt = 1
         else:
             lbl_txt = str(item["base_label"])
             sg_id = "UNIQUE"
@@ -1438,21 +1905,75 @@ def build_fullship_1to1(
         registry_parts[rec_idx]["shape_group_id"] = sg_id
         registry_parts[rec_idx]["identical_group_count"] = grp_cnt
 
+        lbox_placed: tuple[float, float, float, float] | None = None
         if labeling_enabled:
             target_h = float(item["preferred_h"])
-            if item["is_dn"] and lbl_txt == shared_dn_label and len(lbl_txt) <= 3:
-                target_h = max(target_h, 85.0)
-            placed = _find_interior_label_placement(
-                item["poly"],
-                lbl_txt,
-                preferred_h=target_h,
-                min_h=min_label_h,
-                edge_clearance_mm=label_clearance_mm,
-                occupied_boxes=occupied_boxes,
-                prefer_vertical=bool(item["prefer_vertical"]),
-                avoid_x_lines=item["avoid_x_lines"],
-            )
-            if placed is not None:
+            use_outside_leader = (strip_label_mode == "OUTSIDE_WITH_LEADER") and bool(item.get("is_sm", False))
+            ext_placed = None
+            placed = None
+            if use_outside_leader:
+                ext_placed = _find_exterior_leader_placement(
+                    item["poly"],
+                    lbl_txt,
+                    preferred_h=target_h,
+                    min_h=min_label_h,
+                    edge_clearance_mm=label_clearance_mm,
+                    occupied_boxes=occupied_boxes,
+                    avoid_x_lines=item["avoid_x_lines"],
+                )
+            if ext_placed is None:
+                placed = _find_interior_label_placement(
+                    item["poly"],
+                    lbl_txt,
+                    preferred_h=target_h,
+                    min_h=min_label_h,
+                    edge_clearance_mm=label_clearance_mm,
+                    occupied_boxes=occupied_boxes,
+                    prefer_vertical=bool(item["prefer_vertical"]),
+                    avoid_x_lines=item["avoid_x_lines"],
+                )
+            if ext_placed is None and placed is None and strip_label_mode == "OUTSIDE_WITH_LEADER":
+                ext_placed = _find_exterior_leader_placement(
+                    item["poly"],
+                    lbl_txt,
+                    preferred_h=target_h,
+                    min_h=min_label_h,
+                    edge_clearance_mm=label_clearance_mm,
+                    occupied_boxes=occupied_boxes,
+                    avoid_x_lines=item["avoid_x_lines"],
+                )
+            if ext_placed is not None:
+                cx_l, cy_l, rot_l, h_l, lbox, (anc_x, anc_y) = ext_placed
+                tent = msp.add_text(
+                    lbl_txt,
+                    dxfattribs={
+                        "layer": ly_cfg["text_layer"],
+                        "color": 7,
+                        "height": float(h_l),
+                        "rotation": float(rot_l),
+                        "style": ly_cfg["text_style"],
+                        "halign": 1,
+                        "valign": 2,
+                        "insert": (float(cx_l), float(cy_l)),
+                        "align_point": (float(cx_l), float(cy_l)),
+                    },
+                )
+                lent = msp.add_line(
+                    (float(cx_l), float(lbox[1])),
+                    (float(anc_x), float(anc_y)),
+                    dxfattribs={"layer": ly_cfg["text_layer"], "color": 7},
+                )
+                lh = str(tent.dxf.handle)
+                ldh = str(lent.dxf.handle)
+                for tgt in (records[rec_idx], registry_parts[rec_idx]):
+                    tgt["label_handle"] = lh
+                    tgt["label_placement_mode"] = "OUTSIDE_WITH_LEADER"
+                    tgt["leader_handle"] = ldh
+                occupied_boxes.append(lbox)
+                # Keep interior arrow centered independently on OUTSIDE_WITH_LEADER SM plates
+                lbox_placed = None
+                labeled_part_count += 1
+            elif placed is not None:
                 cx_l, cy_l, rot_l, h_l, lbox = placed
                 tent = msp.add_text(
                     lbl_txt,
@@ -1469,13 +1990,54 @@ def build_fullship_1to1(
                     },
                 )
                 lh = str(tent.dxf.handle)
-                records[rec_idx]["label_handle"] = lh
-                registry_parts[rec_idx]["label_handle"] = lh
+                for tgt in (records[rec_idx], registry_parts[rec_idx]):
+                    tgt["label_handle"] = lh
+                    tgt["label_placement_mode"] = "INTERIOR"
+                    tgt["leader_handle"] = ""
                 occupied_boxes.append(lbox)
+                lbox_placed = lbox
                 labeled_part_count += 1
 
-    dxf_name = dxf_filename or f"{vessel_id.replace('.', '_')}_FULLSHIP_1TO1_BLIND.dxf"
-    dxf_path = out_dir / dxf_name
+        if arrow_enabled:
+            arr_placed = _find_interior_arrow_placement(
+                item["poly"],
+                lbox_placed,
+                preferred_arm=float(item.get("preferred_arm_mm", arrow_arm_3a)),
+                min_arm=arrow_min_arm,
+                gap_mm=arrow_gap_mm,
+                edge_clearance_mm=label_clearance_mm,
+                occupied_boxes=occupied_boxes,
+                prefer_vertical=bool(item["prefer_vertical"]),
+            )
+            if arr_placed is not None:
+                ox_a, oy_a, arm_a, abox = arr_placed
+                apts = [(ox_a + ux * arm_a, oy_a + uy * arm_a) for ux, uy in _ENGINEER_L_ARROW_UNIT]
+                aent = msp.add_lwpolyline(
+                    apts,
+                    close=False,
+                    dxfattribs={"layer": ly_cfg["text_layer"], "color": arrow_color},
+                )
+                ah = str(aent.dxf.handle)
+                aorg = [round(ox_a, 2), round(oy_a, 2)]
+                aarm = round(arm_a, 2)
+                psv = {
+                    "arm_len_mm": aarm,
+                    "paper_mm_at_1_to_1": aarm,
+                    "paper_mm_at_1_to_10": round(aarm / 10.0, 2),
+                    "paper_mm_at_1_to_50": round(aarm / 50.0, 2),
+                    "engineer_template_50mm_ratio": round(aarm / 50.0, 3),
+                    "visible_cnc_1_to_1": aarm >= 12.0,
+                }
+                for tgt in (records[rec_idx], registry_parts[rec_idx]):
+                    tgt["arrow_handle"] = ah
+                    tgt["arrow_host_part"] = tgt["part_code"]
+                    tgt["arrow_origin_xy"] = aorg
+                    tgt["arrow_arm_mm"] = aarm
+                    tgt["arrow_dirs"] = ["+X", "+Y"]
+                    tgt["print_scale_visibility"] = psv
+                occupied_boxes.append(abox)
+                arrow_marked_part_count += 1
+
     doc.saveas(dxf_path)
 
     source_map = {
@@ -1484,10 +2046,12 @@ def build_fullship_1to1(
         "profile_id": prof_id,
         "spec_sha256": spec["_meta"]["spec_sha256"],
         "answer_layers_opened": False,
+        "witness_layer_geometry_skipped_blind": bool(blind_locked and witness_preview_layers),
         "zone_bboxes": packer.to_zone_bboxes(),
         "station_origins": station_origins,
         "dim_counts_by_zone": dict(dim_counts),
         "labeled_part_count": labeled_part_count,
+        "arrow_marked_part_count": arrow_marked_part_count,
         "shared_dn_instance_count": shared_dn_instance_count,
         "suon_parts": records,
     }
@@ -1499,6 +2063,7 @@ def build_fullship_1to1(
         "fabrication_part_count": sum(1 for r in registry_parts if r["layer"] != ly_cfg["witness_layer"]),
         "witness_item_count": sum(1 for r in registry_parts if r["layer"] == ly_cfg["witness_layer"]),
         "labeled_part_count": labeled_part_count,
+        "arrow_marked_part_count": arrow_marked_part_count,
         "shared_dn_instance_count": shared_dn_instance_count,
         "parts": registry_parts,
     }
@@ -1587,12 +2152,12 @@ def build_fullship_1to1(
         ],
     }
 
-    smap_path = out_dir / "SOURCE_MAP.json"
-    reg_path = out_dir / "PART_REGISTRY.json"
-    bom_path = out_dir / "BOM.json"
-    smap_path.write_text(json.dumps(source_map, indent=2, ensure_ascii=False), encoding="utf-8")
-    reg_path.write_text(json.dumps(part_registry, indent=2, ensure_ascii=False), encoding="utf-8")
-    bom_path.write_text(json.dumps(bom, indent=2, ensure_ascii=False), encoding="utf-8")
+    smap_path = _safe_out_file(out_dir_p, "SOURCE_MAP.json")
+    reg_path = _safe_out_file(out_dir_p, "PART_REGISTRY.json")
+    bom_path = _safe_out_file(out_dir_p, "BOM.json")
+    _atomic_write_text_no_symlink(smap_path, json.dumps(source_map, indent=2, ensure_ascii=False))
+    _atomic_write_text_no_symlink(reg_path, json.dumps(part_registry, indent=2, ensure_ascii=False))
+    _atomic_write_text_no_symlink(bom_path, json.dumps(bom, indent=2, ensure_ascii=False))
 
     return {
         "run_id": run_id,
@@ -1606,6 +2171,7 @@ def build_fullship_1to1(
         "fabrication_part_count": part_registry["fabrication_part_count"],
         "witness_item_count": part_registry["witness_item_count"],
         "labeled_part_count": labeled_part_count,
+        "arrow_marked_part_count": arrow_marked_part_count,
         "shared_dn_instance_count": shared_dn_instance_count,
     }
 

@@ -12,14 +12,16 @@ Contains zero vessel-specific constants or host paths.
 from __future__ import annotations
 
 import json
+import os
 import re
 import stat
+import tempfile
 from pathlib import Path
 from typing import Any, Sequence
 
 import ezdxf
 
-from .cad_production_gates import sample_lwpolyline_bulge_safe, sha256_file
+from .cad_production_gates import assert_no_source_path_alias, sample_lwpolyline_bulge_safe, sha256_file
 
 _CD_PAT = re.compile(r"\bCD\s*(\d+(?:\.\d+)?)\b(.*)$", re.IGNORECASE)
 _SM_PAT = re.compile(r"\bSM\s*(\d+(?:\.\d+)?)\b(.*)$", re.IGNORECASE)
@@ -48,6 +50,25 @@ def _extract_tail_value(tail: str) -> float | None:
         return None
 
 
+def _atomic_write_text_no_symlink(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text rejecting symlink targets or escaping resolved paths."""
+    if path.is_symlink():
+        raise ValueError(f"SYMLINK_WRITE_TARGET_FORBIDDEN: {path}")
+    parent = path.parent
+    if parent.exists() and parent.is_symlink():
+        raise ValueError(f"SYMLINK_WRITE_DIR_FORBIDDEN: {parent}")
+    parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
 def run_intake_manifest(
     vessel_id: str,
     source_files: Sequence[Path | str],
@@ -57,20 +78,44 @@ def run_intake_manifest(
     role_assignments: dict[str, str] | None = None,
     notes: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Create INTAKE_MANIFEST.json, SOURCE_HASH_MANIFEST.json, and INTAKE_REPORT.md."""
-    out_dir.mkdir(parents=True, exist_ok=True)
+    """Create INTAKE_MANIFEST.json, SOURCE_HASH_MANIFEST.json, and INTAKE_REPORT.md safely."""
+    out_path = Path(out_dir)
+    if out_path.is_symlink():
+        raise ValueError(f"SYMLINK_WRITE_DIR_FORBIDDEN: {out_path}")
+    src_paths = [Path(sf) for sf in source_files]
+    sidecar_targets = [
+        out_path / "SOURCE_HASH_MANIFEST.json",
+        out_path / "INTAKE_MANIFEST.json",
+        out_path / "INTAKE_REPORT.md",
+    ]
+    assert_no_source_path_alias(src_paths, write_targets=sidecar_targets, write_dirs=[out_path])
+    out_path.mkdir(parents=True, exist_ok=True)
+
     hashed_files: list[dict[str, Any]] = []
     missing_files: list[str] = []
-    for sf in source_files:
-        p = Path(sf)
-        if not p.exists():
+    duplicate_source_names: list[str] = []
+    seen_canon_paths: set[str] = set()
+    seen_names: dict[str, str] = {}
+    for p in src_paths:
+        if p.is_symlink():
             missing_files.append(str(p))
             continue
+        if not p.exists() or not p.is_file():
+            missing_files.append(str(p))
+            continue
+        canon_p = os.path.normcase(str(p.resolve()))
+        if canon_p in seen_canon_paths:
+            continue
+        seen_canon_paths.add(canon_p)
+        if p.name.lower() in seen_names and p.name not in duplicate_source_names:
+            duplicate_source_names.append(p.name)
+        seen_names[p.name.lower()] = str(p.resolve())
         st = p.stat()
         os_ro = not bool(st.st_mode & stat.S_IWRITE)
         hashed_files.append({
             "name": p.name,
             "path": str(p),
+            "canonical_path": str(p.resolve()),
             "bytes": st.st_size,
             "sha256": sha256_file(p),
             "protection_status": "BASELINE_HASH_CAPTURED_UNVERIFIED",
@@ -84,6 +129,7 @@ def run_intake_manifest(
         "execution_mode": execution_mode,
         "files": hashed_files,
         "missing_files": missing_files,
+        "duplicate_source_names": duplicate_source_names,
     }
     intake_manifest = {
         "run_id": run_id,
@@ -97,22 +143,25 @@ def run_intake_manifest(
         }),
         "source_file_count": len(hashed_files),
         "missing_source_count": len(missing_files),
+        "duplicate_source_names": duplicate_source_names,
         "sources": hashed_files,
         "notes": list(notes),
     }
 
-    (out_dir / "SOURCE_HASH_MANIFEST.json").write_text(
-        json.dumps(hash_manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+    _atomic_write_text_no_symlink(
+        out_path / "SOURCE_HASH_MANIFEST.json",
+        json.dumps(hash_manifest, indent=2, ensure_ascii=False),
     )
-    (out_dir / "INTAKE_MANIFEST.json").write_text(
-        json.dumps(intake_manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+    _atomic_write_text_no_symlink(
+        out_path / "INTAKE_MANIFEST.json",
+        json.dumps(intake_manifest, indent=2, ensure_ascii=False),
     )
 
     lines = [
         f"# Source Intake Report — {vessel_id} (`run_id={run_id}`)",
         "",
         f"- Execution Mode: `{execution_mode}`",
-        f"- Baseline Source Hashes Captured (immutability verified post-run only): `{len(hashed_files)}` | Missing: `{len(missing_files)}`",
+        f"- Baseline Source Hashes Captured (immutability verified post-run only): `{len(hashed_files)}` | Missing: `{len(missing_files)}` | Duplicate Basenames: `{len(duplicate_source_names)}`",
         "",
         "| Source File | Bytes | Protection | SHA-256 |",
         "|---|---:|---|---|",
@@ -120,15 +169,17 @@ def run_intake_manifest(
     for hf in hashed_files:
         lines.append(f"| `{hf['name']}` | {hf['bytes']} | `{hf['protection_status']}` | `{hf['sha256']}` |")
     lines.append("")
-    (out_dir / "INTAKE_REPORT.md").write_text("\n".join(lines), encoding="utf-8")
+    _atomic_write_text_no_symlink(out_path / "INTAKE_REPORT.md", "\n".join(lines))
 
-    ok = len(hashed_files) > 0 and len(missing_files) == 0
+    ok = len(hashed_files) > 0 and len(missing_files) == 0 and len(duplicate_source_names) == 0
     return {
         "status": "PASS" if ok else "FAIL",
         "run_id": run_id,
         "hashed_source_count": len(hashed_files),
         "missing_files": missing_files,
+        "duplicate_source_names": duplicate_source_names,
         "source_hashes": {hf["name"]: hf["sha256"] for hf in hashed_files},
+        "source_hashes_by_path": {hf["canonical_path"]: hf["sha256"] for hf in hashed_files},
     }
 
 
@@ -143,8 +194,17 @@ def scan_design_inventory(
     doc: Any | None = None,
     out_path: Path | None = None,
     run_id: str = "",
+    forbidden_layers: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Scan ONLY non-answer design layers to build DESIGN_INVENTORY.json."""
+    forb_u = {str(x).strip().upper() for x in forbidden_layers if str(x).strip()}
+    for tl in text_scan_layers:
+        if str(tl).strip().upper() in forb_u:
+            raise ValueError(f"BLIND_ANSWER_LAYER_POLICY_VIOLATION: text_scan_layers includes forbidden layer {tl!r}")
+    for wl in witness_layer_names:
+        if str(wl).strip().upper() in forb_u:
+            raise ValueError(f"BLIND_ANSWER_LAYER_POLICY_VIOLATION: witness_layer_names includes forbidden layer {wl!r}")
+
     if doc is None:
         if source_dxf_path is None:
             raise ValueError("scan_design_inventory requires doc or source_dxf_path")
@@ -174,6 +234,8 @@ def scan_design_inventory(
         lay = str(ent.dxf.get("layer", ""))
         dt = ent.dxftype()
 
+        if lay.upper() in forb_u:
+            continue
         if lay.startswith(fr_layer_prefix) and dt == "LWPOLYLINE":
             suffix = lay[pref_len:]
             if suffix.isdigit():
@@ -262,6 +324,7 @@ def scan_design_inventory(
         "run_id": run_id,
         "source_dxf_name": source_dxf_path.name if source_dxf_path else "",
         "answer_layers_scanned": False,
+        "forbidden_layers_enforced": sorted(forb_u),
         "scanned_text_layers": sorted(scan_layers_set),
         "stations": sorted(stations_set),
         "station_count": len(stations_set),
@@ -273,8 +336,10 @@ def scan_design_inventory(
         "witness_layers": witness_counts,
     }
     if out_path is not None:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(inventory, indent=2, ensure_ascii=False), encoding="utf-8")
+        _atomic_write_text_no_symlink(
+            Path(out_path),
+            json.dumps(inventory, indent=2, ensure_ascii=False),
+        )
     return inventory
 
 
@@ -420,6 +485,8 @@ def check_design_inventory_coverage(
         "MISSING_REQUIRED_STATIONS": missing_required_stations,
     }
     if out_path is not None:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        _atomic_write_text_no_symlink(
+            Path(out_path),
+            json.dumps(report, indent=2, ensure_ascii=False),
+        )
     return report

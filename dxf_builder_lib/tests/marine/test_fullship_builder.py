@@ -508,3 +508,242 @@ def test_max_flat_or_hull_plus_h_transitions_smoothly_from_rising_to_flat(tmp_pa
     ox1, oy1 = smap["station_origins"]["1"]
     dn1_out = [(p[0] - ox1, p[1] - oy1) for p in doc.entitydb.get(by_code["FR_001-DN-6"]["handle"]).get_points("xy")]
     assert abs(max(p[1] for p in dn1_out) - 500.0) <= 1.0
+
+
+def test_v36_workdoc_naming_and_interior_l_arrows_on_chu(tmp_path: Path) -> None:
+    import math
+    from dxf_builder_lib.marine import run_universal_cad_gates
+
+    def _point_in_poly(pt: tuple[float, float], poly: list[tuple[float, float]]) -> bool:
+        x, y = pt
+        inside = False
+        n = len(poly)
+        j = n - 1
+        for i in range(n):
+            xi, yi = poly[i]
+            xj, yj = poly[j]
+            if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / ((yj - yi) + 1e-18) + xi):
+                inside = not inside
+            j = i
+        return inside
+
+    def _sample_poly(ent) -> list[tuple[float, float]]:
+        pts = list(ent.get_points("xyb"))
+        out: list[tuple[float, float]] = []
+        n = len(pts)
+        for i in range(n):
+            x0, y0, b = pts[i]
+            x1, y1, _ = pts[(i + 1) % n]
+            out.append((float(x0), float(y0)))
+            if abs(float(b)) > 1e-6:
+                chord = math.hypot(x1 - x0, y1 - y0)
+                if chord > 1e-6:
+                    ang = 4.0 * math.atan(float(b))
+                    rad = abs(chord / (2.0 * math.sin(ang / 2.0)))
+                    mx, my = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+                    h = math.sqrt(max(0.0, rad * rad - (chord / 2.0) ** 2))
+                    ux, uy = -(y1 - y0) / chord, (x1 - x0) / chord
+                    sign = 1.0 if float(b) >= 0 else -1.0
+                    cx = mx + sign * h * (1.0 if abs(ang) <= math.pi else -1.0) * ux
+                    cy = my + sign * h * (1.0 if abs(ang) <= math.pi else -1.0) * uy
+                    a0 = math.atan2(y0 - cy, x0 - cx)
+                    for k in range(1, 8):
+                        ak = a0 + ang * (k / 8.0)
+                        out.append((cx + rad * math.cos(ak), cy + rad * math.sin(ak)))
+        return out
+
+    spec, loft = _make_v2_spec_and_loft()
+    spec["plate_extraction"] = {"arrow_outside_contour": False}
+    spec["fullship_config"]["part_labeling"] = {
+        "enabled": True,
+        "shared_dn_label": "DN",
+        "dn_match_tol_mm": 0.5,
+        "station_separator": ".",
+        "single_sn_index_one": True,
+        "single_dn_index_one": True,
+        "girder_label_prefix": "SD ",
+        "orientation_arrow": {"enabled": True, "arm_len_mm": 50.0, "min_arm_len_mm": 12.0, "gap_mm": 4.0, "color": 7},
+    }
+
+    res = build_fullship_1to1(spec, loft, out_dir=tmp_path, run_id="TEST_V36_ARROW")
+    smap = json.loads(res["source_map_path"].read_text(encoding="utf-8"))
+    preg = json.loads(res["part_registry_path"].read_text(encoding="utf-8"))
+    doc = ezdxf.readfile(res["dxf_path"])
+
+    src_doc = ezdxf.new("AC1021")
+    src_doc.layers.add("DOTHI", color=8)
+    cl_x = spec["fullship_config"]["cl_x"]
+    for st_idx, sec in loft.sections.items():
+        src_doc.modelspace().add_lwpolyline([(cl_x + x, y) for x, y in sec.pts], close=False, dxfattribs={"layer": f"FR_{st_idx}"})
+    src_dxf = tmp_path / "src_scale_ref.dxf"
+    src_doc.saveas(src_dxf)
+
+    assert preg["arrow_marked_part_count"] == preg["fabrication_part_count"]
+    assert preg["labeled_part_count"] == preg["fabrication_part_count"]
+
+    labels = {r["part_code"]: r.get("drawing_label") for r in smap["suon_parts"]}
+    assert labels["CD0"] == "SD 0"
+    assert labels["CD1"] == "SD 1"
+    assert labels["SM1"] == "SM1"
+    assert labels["FR_004-SN1"] == "4.SN1"
+    assert labels["FR_004-SN2"] == "4.SN2"
+    assert labels["FR_008-SN"] == "8.SN1"
+    assert labels["FR_008-MH"] == "8.MH"
+    assert labels["FR_011-DN-2"] == "11.DN2"
+    assert any(v == "DN" for v in labels.values())
+
+    arrow_parts = [r for r in smap["suon_parts"] if r.get("arrow_handle")]
+    assert len(arrow_parts) == preg["fabrication_part_count"]
+    for rec in arrow_parts:
+        arrow_ent = doc.entitydb.get(rec["arrow_handle"])
+        contour_ent = doc.entitydb.get(rec["handle"])
+        assert arrow_ent is not None and contour_ent is not None
+        assert arrow_ent.dxftype() == "LWPOLYLINE"
+        assert arrow_ent.dxf.layer == "chu"
+        assert int(arrow_ent.dxf.color) == 7
+        assert not arrow_ent.closed
+        apts = [(float(p[0]), float(p[1])) for p in arrow_ent.get_points("xy")]
+        assert len(apts) == 9
+        poly = _sample_poly(contour_ent)
+        assert all(_point_in_poly(pt, poly) for pt in apts), f"arrow escaped contour for {rec['part_code']}"
+
+    eng = run_engineering_gates(
+        dxf_path=res["dxf_path"],
+        source_map_path=res["source_map_path"],
+        part_registry_path=res["part_registry_path"],
+        bom_path=res["bom_path"],
+        profile="LS70_2615SD_ENGINEER",
+        source_scale_check_dxf=src_dxf,
+        source_doc=src_doc,
+        spec=spec,
+        min_closed_contours=30,
+        min_group_counts={"3A_FRAMES": 20, "3B_LONGITUDINAL": 5, "3C_BULKHEADS": 2},
+        min_total_dims=12,
+        min_dims_per_zone={"3A_FRAMES": 4, "3B_LONGITUDINAL": 4, "3C_BULKHEADS": 2},
+        require_native_dwg_handles=False,
+    )
+    assert eng["overall_pass"] is True, eng
+    univ = run_universal_cad_gates(
+        profile="LS70_2615SD_ENGINEER",
+        dxf_path=res["dxf_path"],
+        source_map_path=res["source_map_path"],
+        skip_autocad=True,
+    )
+    assert univ["gates"]["G06_STRUCTURAL_CONTOUR_INTEGRITY"]["open_fabrication_contour_count"] == 0
+
+
+def test_sec_p1_1_and_sec_p1_3_safe_ids_and_blind_layer_lock(tmp_path: Path) -> None:
+    import pytest
+    from dxf_builder_lib.marine.vessel_spec import load_and_validate_vessel_spec
+
+    spec, loft = _make_v2_spec_and_loft()
+    for bad_vid in ("../escape", "sub/dir", "CON", "aux"):
+        bad = json.loads(json.dumps(spec))
+        bad["vessel_id"] = bad_vid
+        with pytest.raises(ValueError):
+            load_and_validate_vessel_spec(bad)
+
+    for bad_fn in ("../evil.dxf", "dir\\evil.dxf", "NUL.dxf", "bad.txt"):
+        with pytest.raises(ValueError, match="UNSAFE_DXF_FILENAME"):
+            build_fullship_1to1(spec, loft, out_dir=tmp_path, run_id="BAD_FN", dxf_filename=bad_fn)
+
+    for bad_layer in ("0", "ANH TRUNG"):
+        bad_w = json.loads(json.dumps(spec))
+        bad_w["fullship_config"]["source_witness_layers"] = [bad_layer]
+        with pytest.raises(ValueError, match="BLIND_ANSWER_LAYER_POLICY_VIOLATION"):
+            load_and_validate_vessel_spec(bad_w)
+        bad_t = json.loads(json.dumps(spec))
+        bad_t["fullship_config"]["inventory_text_layers"] = [bad_layer]
+        with pytest.raises(ValueError, match="BLIND_ANSWER_LAYER_POLICY_VIOLATION"):
+            load_and_validate_vessel_spec(bad_t)
+
+    # Under BLIND_BENCHMARK + LOCKED_UNTIL_HASH, build_fullship_1to1 never emits raw source_doc witness geometry
+    src_doc = ezdxf.new("AC1021")
+    src_doc.layers.add("PDF_WIT")
+    src_doc.modelspace().add_lwpolyline([(0.0, 0.0), (500.0, 0.0), (500.0, 200.0)], dxfattribs={"layer": "PDF_WIT"})
+    spec_blind = json.loads(json.dumps(spec))
+    spec_blind["fullship_config"]["source_witness_layers"] = ["PDF_WIT"]
+    spec_blind["fullship_config"]["witness_items"] = [{"item_id": "WIT_1", "open_gap_id": "GAP_TEST", "label": "W1"}]
+    res = build_fullship_1to1(spec_blind, loft, source_doc=src_doc, out_dir=tmp_path, run_id="TEST_BLIND")
+    smap = json.loads(res["source_map_path"].read_text(encoding="utf-8"))
+    assert smap["witness_layer_geometry_skipped_blind"] is True
+    assert smap["answer_layers_opened"] is False
+
+
+def test_v36_curve_slice_dn_clustering_and_outside_leader_sm_labels(tmp_path: Path) -> None:
+    from dxf_builder_lib.marine.engineering_gates import audit_cnc_labels_and_arrows
+    from dxf_builder_lib.marine.marine_primitives import point_in_polygon
+
+    # 1) Create a 3-station hull where S0 has extra bottom vertices vs S1 (same Y(x) curve <=0.2mm), S2 differs by 40mm
+    spec, _ = _make_v2_spec_and_loft()
+    curves = {
+        0: [(0.0, 20.0), (400.0, 20.0), (800.0, 20.0), (1550.0, 20.0), (2325.0, 20.0), (3200.0, 20.0), (4650.0, 20.0), (5400.0, 900.0), (5800.0, 4800.0)],
+        1: [(0.0, 20.0), (1550.0, 20.1), (4650.0, 20.0), (5350.0, 900.0), (6050.0, 4800.0)],
+        2: [(0.0, 80.0), (2325.0, 60.0), (4650.0, 20.0), (5250.0, 900.0), (5650.0, 4800.0)],
+    }
+    loft = HullStationLoft.from_station_curves(curves, pitch_mm=500.0)
+    fcfg = spec["fullship_config"]
+    fcfg["regimes"] = [
+        {
+            "regime_id": "CARGO",
+            "station_start": 0,
+            "station_end": 2,
+            "floor_mode": "MAX_FLAT_OR_HULL_PLUS_H",
+            "floor_height_mm": 500.0,
+            "girder_x_mm": [0.0, 775.0, 1550.0, 2325.0, 3100.0, 3875.0],
+            "inner_wall_x_mm": 4650.0,
+            "deck_beam_depth_mm": 180.0,
+            "deck_plate_thk_mm": 12.0,
+            "side_depth_mm": 180.0,
+            "thk_tag": "s8",
+            "thk_mm": 8.0,
+        }
+    ]
+    fcfg["bulkheads"] = [{"code": "BH_S1", "station_index": 1, "deck_plate_offset_mm": 12.0, "mirror_full_breadth": True, "thk_tag": "s8"}]
+    fcfg["layout"] = {"frame_cols": 3, "frame_cell_w": 9200.0, "frame_cell_h": 8600.0, "dim_stations": [0, 1, 2]}
+    spec["plate_extraction"] = {"arrow_outside_contour": False}
+    fcfg["part_labeling"] = {
+        "enabled": True,
+        "shared_dn_label": "DN",
+        "dn_match_tol_mm": 0.5,
+        "preferred_height_mm": 50.0,
+        "min_height_mm": 18.0,
+        "strip_label_mode": "OUTSIDE_WITH_LEADER",
+        "station_separator": ".",
+        "single_sn_index_one": True,
+        "single_dn_index_one": True,
+        "girder_label_prefix": "SD ",
+        "orientation_arrow": {"enabled": True, "arm_len_mm": 50.0, "bulkhead_arm_len_mm": 80.0, "strip_arm_len_mm": 80.0, "min_arm_len_mm": 12.0, "gap_mm": 4.0, "color": 7},
+    }
+
+    res = build_fullship_1to1(spec, loft, out_dir=tmp_path, run_id="TEST_OUT_LDR")
+    smap = json.loads(res["source_map_path"].read_text(encoding="utf-8"))
+    doc = ezdxf.readfile(res["dxf_path"])
+
+    by_code = {r["part_code"]: r for r in smap["suon_parts"]}
+    # S0 bay 1 (extra vertices) and S1 bay 1 must cluster together as shared DN; S2 bay 1 (rising +60mm) stays unique
+    assert by_code["FR_000-DN-1"]["drawing_label"] == "DN"
+    assert by_code["FR_001-DN-1"]["drawing_label"] == "DN"
+    assert by_code["FR_000-DN-1"]["shape_group_id"] == by_code["FR_001-DN-1"]["shape_group_id"]
+    assert by_code["FR_002-DN-1"]["shape_group_id"] == "UNIQUE"
+    assert by_code["FR_002-DN-1"]["drawing_label"] == "2.DN1"
+
+    # OUTSIDE_WITH_LEADER puts SM1 text outside SM1 contour with leader LINE on chu, while L-arrow stays strictly inside
+    sm1_rec = by_code["SM1"]
+    assert sm1_rec["label_placement_mode"] == "OUTSIDE_WITH_LEADER"
+    assert sm1_rec["leader_handle"]
+    sm1_poly = [(float(p[0]), float(p[1])) for p in doc.entitydb.get(sm1_rec["handle"]).get_points("xy")]
+    sm1_txt = doc.entitydb.get(sm1_rec["label_handle"])
+    sm1_ap = sm1_txt.dxf.align_point
+    assert not point_in_polygon((float(sm1_ap.x), float(sm1_ap.y)), sm1_poly)
+    assert sm1_rec["marking_face"] == "TOP_FACE"
+    assert sm1_rec["arrow_host_part"] == "SM1"
+    sm1_arr = doc.entitydb.get(sm1_rec["arrow_handle"])
+    assert all(point_in_polygon((float(p[0]), float(p[1])), sm1_poly) for p in sm1_arr.get_points("xy"))
+
+    # Detached magenta title in right margin + independent audit pass
+    magenta_titles = [e.dxf.text for e in doc.modelspace().query("TEXT") if int(e.dxf.get("color", 0)) == 6]
+    assert "SM1-1250" in magenta_titles
+    assert "SD 0 - 0" in magenta_titles
+    audit = audit_cnc_labels_and_arrows(res["dxf_path"], res["source_map_path"], spec, run_id="TEST_OUT_LDR")
+    assert audit["status"] == "PASS", audit

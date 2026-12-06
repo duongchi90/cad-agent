@@ -22,7 +22,7 @@ import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import ezdxf
 from PIL import Image, ImageDraw, ImageFont
@@ -41,6 +41,7 @@ from .cad_production_gates import (
 )
 from .design_inventory import check_design_inventory_coverage, run_intake_manifest, scan_design_inventory
 from .engineering_gates import (
+    audit_cnc_labels_and_arrows,
     merge_gate_reports,
     polygon_signed_area,
     run_artifact_coherence_gate,
@@ -52,9 +53,15 @@ from .hull_loft import HullStationLoft
 from .pilot_harness import check_dwg_lock_or_fail, sync_dwg_handles_from_dxfout
 from .preflight_audit import PreflightRecord, run_preflight_audit
 from .vessel_spec import (
+    GATE_RECEIPTS_SCHEMA_PATH,
     REQUIRED_REVIEW_GOVERNANCE,
+    SCHEMA_PATH_V2,
     classify_spec_gaps,
+    get_forbidden_blind_layers,
     load_and_validate_vessel_spec,
+    validate_gate_receipt_schema,
+    validate_safe_dxf_filename,
+    validate_safe_vessel_id,
     validate_safe_zoom_view_name,
 )
 
@@ -104,15 +111,40 @@ def _safe_zoom_png_path(out_dir: Path, raw_name: Any) -> Path:
     return resolved
 
 
+def _find_overlapping_lock(resolved_out: Path) -> Path | None:
+    """Return existing ancestor or descendant .pipeline_run.lock overlapping resolved_out."""
+    for anc in resolved_out.parents:
+        cand = anc / ".pipeline_run.lock"
+        if cand.exists():
+            return cand
+    out_norm = os.path.normcase(str(resolved_out))
+    for dirpath, _, filenames in os.walk(resolved_out, followlinks=False):
+        if os.path.normcase(os.path.abspath(dirpath)) == out_norm:
+            continue
+        if ".pipeline_run.lock" in filenames:
+            return Path(dirpath) / ".pipeline_run.lock"
+    return None
+
+
 @contextlib.contextmanager
 def _acquire_output_dir_lock(out_dir: Path, run_id: str) -> Any:
-    """Exclusive lockfile preventing overlapping scheduled/manual runs on the same out_dir."""
-    lock_file = out_dir / ".pipeline_run.lock"
+    """Exclusive lockfile preventing overlapping sibling, parent, or child runs on out_dir."""
+    if out_dir.exists() and out_dir.is_symlink():
+        raise ValueError(f"SYMLINK_WRITE_DIR_FORBIDDEN: {out_dir}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    resolved_out = out_dir.resolve()
+    overlap = _find_overlapping_lock(resolved_out)
+    if overlap is not None:
+        raise RuntimeError(f"PIPELINE_OUTPUT_DIR_LOCKED: overlapping lock {overlap} blocks {resolved_out}")
+    lock_file = resolved_out / ".pipeline_run.lock"
+    if lock_file.is_symlink():
+        raise ValueError(f"SYMLINK_WRITE_TARGET_FORBIDDEN: {lock_file}")
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
     try:
         fd = os.open(str(lock_file), flags)
     except FileExistsError as exc:
         raise RuntimeError(f"PIPELINE_OUTPUT_DIR_LOCKED: {lock_file} already held by another run") from exc
+    acquired = True
     try:
         payload = json.dumps({
             "run_id": run_id,
@@ -122,15 +154,24 @@ def _acquire_output_dir_lock(out_dir: Path, run_id: str) -> Any:
         os.write(fd, payload.encode("utf-8"))
         os.close(fd)
         fd = -1
+        # Lock-then-recheck fence closes parent/child creation races
+        overlap_after = _find_overlapping_lock(resolved_out)
+        if overlap_after is not None:
+            raise RuntimeError(f"PIPELINE_OUTPUT_DIR_LOCKED: overlapping lock {overlap_after} detected after acquire")
         yield lock_file
     finally:
         if fd >= 0:
             os.close(fd)
-        lock_file.unlink(missing_ok=True)
+        if acquired and lock_file.exists() and not lock_file.is_symlink():
+            lock_file.unlink(missing_ok=True)
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    """Atomically write UTF-8 text via sibling temporary file and os.replace."""
+    """Atomically write UTF-8 text via sibling temporary file rejecting symlinks."""
+    if path.is_symlink():
+        raise ValueError(f"SYMLINK_WRITE_TARGET_FORBIDDEN: {path}")
+    if path.parent.exists() and path.parent.is_symlink():
+        raise ValueError(f"SYMLINK_WRITE_DIR_FORBIDDEN: {path.parent}")
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
@@ -379,7 +420,7 @@ def render_fullship_zoom_pngs(
         "views": rendered_entries,
     }
     manifest_path = out_dir.parent / "ZOOM_MANIFEST.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    _atomic_write_text(manifest_path, json.dumps(manifest, indent=2, ensure_ascii=False))
     return {"paths": [Path(e["path"]) for e in rendered_entries], "manifest_path": manifest_path, "manifest": manifest}
 
 
@@ -483,11 +524,13 @@ def _run_pilot_fail_fast(
     pfcfg["longitudinal_girders"] = []
     pfcfg["side_stringers"] = []
 
+    safe_vid = validate_safe_vessel_id(spec["vessel_id"])
+    pilot_dxf_name = validate_safe_dxf_filename(f"{safe_vid.replace('.', '_')}_PILOT.dxf")
     p_res = build_fullship_1to1(
         pilot_spec,
         pilot_loft,
         out_dir=pilot_dir,
-        dxf_filename=f"{spec['vessel_id'].replace('.', '_')}_PILOT.dxf",
+        dxf_filename=pilot_dxf_name,
         source_handles={s: src_handles[s] for s in picks if s in src_handles},
         source_file_label=source_dxf.name,
         run_id=run_id,
@@ -526,7 +569,7 @@ def _run_pilot_fail_fast(
         "g14": g14_pilot,
         "zoom_manifest": str(png_res["manifest_path"]),
     }
-    (pilot_dir / "PILOT_STAGE_REPORT.json").write_text(json.dumps(pilot_report, indent=2, ensure_ascii=False), encoding="utf-8")
+    _atomic_write_text(pilot_dir / "PILOT_STAGE_REPORT.json", json.dumps(pilot_report, indent=2, ensure_ascii=False))
     if not pilot_report["overall_pass"]:
         raise RuntimeError(f"Stage S2 Pilot fail-fast triggered: G10-13={g10_13_pilot['status_buckets']} G14={g14_pilot['status']}")
     return pilot_report
@@ -684,7 +727,7 @@ def _run_post_lock_reveal(
     }
     dj = out_dir / "FULLSHIP_VS_ENGINEER_DELTA.json"
     dm = out_dir / "FULLSHIP_VS_ENGINEER_DELTA.md"
-    dj.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    _atomic_write_text(dj, json.dumps(payload, indent=2, ensure_ascii=False))
 
     lines = [
         f"# {spec['vessel_id']} Full-Ship 1:1 Blind vs Engineer Post-Lock Delta (`run_id={run_id}`)",
@@ -718,7 +761,7 @@ def _run_post_lock_reveal(
             ewh = f"{cg['engineer_assembly_wh_mm'][0]} x {cg['engineer_assembly_wh_mm'][1]}"
             lines.append(f"| `{cg['group_id']}` (`FR_{cg['station_index']}`) | {csum} | {esum} | `{cwh}` vs `{ewh}` | {cg['engineer_vertical_overlap_mm']} mm | {cg['note']} |")
     lines.extend(["", "Status: `REVIEW_ONLY / PARTIAL_WITH_OPEN_GAPS / MARINE=NOT_ADMITTED / CNC=HOLD / HOLDOUT=SEALED / NO_AUTO_MERGE`."])
-    dm.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _atomic_write_text(dm, "\n".join(lines) + "\n")
     return dj, dm
 
 
@@ -738,22 +781,52 @@ def run_vessel_pipeline(
 ) -> dict[str, Any]:
     """Run closed-loop fail-fast S0-S6 full-ship pipeline cleanly."""
     protected_src_paths = [source_dxf]
-    if negative_oracle_dxf is not None:
-        protected_src_paths.append(negative_oracle_dxf)
+    for opt_src in (
+        negative_oracle_dxf,
+        negative_oracle_source_map,
+        negative_oracle_registry,
+        negative_oracle_bom,
+    ):
+        if opt_src is not None:
+            protected_src_paths.append(opt_src)
+    all_write_targets: list[Path] = [
+        out_dir / "INTAKE_MANIFEST.json",
+        out_dir / "SOURCE_HASH_MANIFEST.json",
+        out_dir / "INTAKE_REPORT.md",
+        out_dir / "DESIGN_INVENTORY.json",
+        out_dir / "SPEC_COVERAGE_REPORT.json",
+        out_dir / "GATE0_PREFLIGHT.json",
+        out_dir / "GATE0_PREFLIGHT.md",
+        out_dir / "SOURCE_MAP.json",
+        out_dir / "PART_REGISTRY.json",
+        out_dir / "BOM.json",
+        out_dir / "ENGINEERING_GATES_PRE_NATIVE.json",
+        out_dir / "FULLSHIP_BLIND_HASH_LOCK.json",
+        out_dir / "G14_CROSS_ZONE_3D_CONSISTENCY.json",
+        out_dir / "CNC_LABEL_AND_ARROW_AUDIT.json",
+        out_dir / "G15_ARTIFACT_SET_COHERENCE.json",
+        out_dir / "G01_G15_UNIFIED_GATES_REPORT.json",
+        out_dir / "HANDOFF_SUMMARY.json",
+        out_dir / "ZOOM_MANIFEST.json",
+        out_dir / "FULLSHIP_VS_ENGINEER_DELTA.json",
+        out_dir / "FULLSHIP_VS_ENGINEER_DELTA.md",
+        out_dir / "NEGATIVE_ORACLE_CHECK.json",
+        out_dir / "SCHEMA_VALIDATION_RECEIPT.json",
+        out_dir / "native_receipt" / "receipt.json",
+        out_dir / "pilot_stage" / "PILOT_STAGE_REPORT.json",
+        out_dir / "pilot_stage" / "SOURCE_MAP.json",
+        out_dir / "pilot_stage" / "PART_REGISTRY.json",
+        out_dir / "pilot_stage" / "BOM.json",
+        out_dir / "pilot_stage" / "ZOOM_MANIFEST.json",
+    ]
     assert_no_source_path_alias(
         protected_src_paths,
-        write_targets=[
-            spec_path if spec_path.resolve().parent == out_dir.resolve() else None,
-            out_dir / "SOURCE_MAP.json",
-            out_dir / "PART_REGISTRY.json",
-            out_dir / "BOM.json",
-            out_dir / "HANDOFF_SUMMARY.json",
-            out_dir / "G15_ARTIFACT_SET_COHERENCE.json",
-            out_dir / "G01_G15_UNIFIED_GATES_REPORT.json",
-            out_dir / "native_receipt" / "receipt.json",
-        ],
+        write_targets=all_write_targets,
         write_dirs=[out_dir, out_dir / "native_receipt", out_dir / "pilot_stage", out_dir / "zoom_pngs"],
     )
+    assert_no_source_path_alias([spec_path], write_targets=all_write_targets, write_dirs=())
+    if out_dir.exists() and out_dir.is_symlink():
+        raise ValueError(f"SYMLINK_WRITE_DIR_FORBIDDEN: {out_dir}")
     out_dir.mkdir(parents=True, exist_ok=True)
     active_run_id = run_id or _default_run_id()
     with _acquire_output_dir_lock(out_dir, active_run_id):
@@ -770,6 +843,7 @@ def run_vessel_pipeline(
             negative_oracle_bom=negative_oracle_bom,
             accore_exe=accore_exe,
             render_zooms=render_zooms,
+            protected_src_paths=protected_src_paths,
         )
 
 
@@ -787,20 +861,31 @@ def _run_vessel_pipeline_locked(
     negative_oracle_bom: Path | None,
     accore_exe: Path,
     render_zooms: bool,
+    protected_src_paths: Sequence[Path] = (),
 ) -> dict[str, Any]:
     sha_before = sha256_file(source_dxf)
 
     # Stage S1 spec load & gap taxonomy first (pure JSON check before heavy DXF load)
     spec = load_and_validate_vessel_spec(spec_path)
+    safe_vid = validate_safe_vessel_id(spec["vessel_id"])
+    cand_dxf_name = validate_safe_dxf_filename(f"{safe_vid.replace('.', '_')}_FULLSHIP_1TO1_BLIND.dxf")
+    cand_dxf_target = out_dir / cand_dxf_name
+    assert_no_source_path_alias(
+        [*protected_src_paths, spec_path],
+        write_targets=[cand_dxf_target, cand_dxf_target.with_suffix(".dwg")],
+        write_dirs=(),
+    )
     profile_id = str(spec["presentation_profile"]["profile_id"])
+    prof_loaded = load_profile(profile_id, allow_external_profile_path=False)
+    forb_layers = sorted(get_forbidden_blind_layers(spec, prof_loaded))
     fcfg = spec["fullship_config"]
     gap_buckets = classify_spec_gaps(spec)
     if gap_buckets["BLOCKING_GAP"]:
         raise RuntimeError(f"Stage S1 aborted due to BLOCKING_GAP entries: {gap_buckets['BLOCKING_GAP']}")
 
-    # Stage S0 (G00A Intake + Source Hash Manifest)
+    # Stage S0 (G00A Intake + Source Hash Manifest + Draft 2020-12 Schema Check)
     g00a = run_intake_manifest(
-        vessel_id=str(spec["vessel_id"]),
+        vessel_id=safe_vid,
         source_files=[source_dxf],
         out_dir=out_dir,
         run_id=active_run_id,
@@ -808,6 +893,8 @@ def _run_vessel_pipeline_locked(
     )
     if g00a["status"] != "PASS":
         raise RuntimeError(f"Gate G00A failed: {g00a}")
+    shm_payload = json.loads((out_dir / "SOURCE_HASH_MANIFEST.json").read_text(encoding="utf-8"))
+    validate_gate_receipt_schema(shm_payload, def_name="G00A_INTAKE_AND_SOURCE_HASH")
 
     # Load immutable source DXF ONCE for G00B, Pilot, G10, G14, and optional post-lock reveal
     src_doc = ezdxf.readfile(source_dxf)
@@ -828,6 +915,7 @@ def _run_vessel_pipeline_locked(
         doc=src_doc,
         out_path=out_dir / "DESIGN_INVENTORY.json",
         run_id=active_run_id,
+        forbidden_layers=forb_layers,
     )
     g00b = check_design_inventory_coverage(
         inventory=inventory,
@@ -835,6 +923,7 @@ def _run_vessel_pipeline_locked(
         out_path=out_dir / "SPEC_COVERAGE_REPORT.json",
         run_id=active_run_id,
     )
+    validate_gate_receipt_schema(g00b, def_name="G00B_DESIGN_INVENTORY_COVERAGE")
     if g00b["status"] != "PASS":
         raise RuntimeError(
             "Gate G00B DESIGN_INVENTORY_COVERAGE failed "
@@ -865,9 +954,9 @@ def _run_vessel_pipeline_locked(
     ]
     pre_json = out_dir / "GATE0_PREFLIGHT.json"
     pre_md = out_dir / "GATE0_PREFLIGHT.md"
-    pre_payload = run_preflight_audit(str(spec["vessel_id"]), preflight_recs, [source_dxf], pre_json, pre_md)
+    pre_payload = run_preflight_audit(safe_vid, preflight_recs, [source_dxf], pre_json, pre_md)
     pre_payload["run_id"] = active_run_id
-    pre_json.write_text(json.dumps(pre_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    _atomic_write_text(pre_json, json.dumps(pre_payload, indent=2, ensure_ascii=False))
 
     # Loft 158 design frame curves
     loft, src_handles = HullStationLoft.from_dxf_layers(
@@ -918,16 +1007,18 @@ def _run_vessel_pipeline_locked(
     )
     g14_pre = run_cross_zone_3d_consistency_gate(dxf_path=dxf_path, source_map_path=smap_path, spec=spec, loft=loft)
     eng_pre_payload = {"run_id": active_run_id, **eng_pre, "g14": g14_pre}
-    (out_dir / "ENGINEERING_GATES_PRE_NATIVE.json").write_text(json.dumps(eng_pre_payload, indent=2), encoding="utf-8")
+    eng_pre_path = out_dir / "ENGINEERING_GATES_PRE_NATIVE.json"
+    _atomic_write_text(eng_pre_path, json.dumps(eng_pre_payload, indent=2))
     if not eng_pre["overall_pass"] or g14_pre["status"] != "PASS":
         raise RuntimeError(f"Stage S3 pre-native fail-fast triggered: G10-13={eng_pre['status_buckets']} G14={g14_pre}")
 
     # Stage S4: Native AutoCAD 2027 SAVEAS/AUDIT (immutable copy) + handle sync + G01-G15
     dwg_path: Path | None = None
+    native_receipt_path: Path | None = None
     if not skip_autocad:
         dwg_path = dxf_path.with_suffix(".dwg")
         check_dwg_lock_or_fail(dwg_path)
-        prof = load_profile(profile_id)
+        prof = load_profile(profile_id, allow_external_profile_path=False)
         hdr = prof.get("header_expectations") or {}
         ds_used = list(prof.get("expected_used_dimstyles") or ["1-50"])[0]
         dim_layer = str(hdr.get("$CLAYER", "Dim"))
@@ -947,13 +1038,13 @@ def _run_vessel_pipeline_locked(
 
         smap_data = json.loads(smap_path.read_text(encoding="utf-8"))
         sync_dwg_handles_from_dxfout(rt_sync_dxf, smap_data)
-        smap_path.write_text(json.dumps(smap_data, indent=2, ensure_ascii=False), encoding="utf-8")
+        _atomic_write_text(smap_path, json.dumps(smap_data, indent=2, ensure_ascii=False))
 
         dwg_h_map = {str(r["part_code"]): str(r.get("dwg_handle", "")) for r in smap_data.get("suon_parts", [])}
         reg_data = json.loads(reg_path.read_text(encoding="utf-8"))
         for pr in reg_data.get("parts", []):
             pr["dwg_handle"] = dwg_h_map.get(str(pr["part_code"]), "")
-        reg_path.write_text(json.dumps(reg_data, indent=2, ensure_ascii=False), encoding="utf-8")
+        _atomic_write_text(reg_path, json.dumps(reg_data, indent=2, ensure_ascii=False))
 
     cand_dxf_sha = sha256_file(dxf_path)
     cand_dwg_sha = sha256_file(dwg_path) if (dwg_path and dwg_path.exists()) else None
@@ -962,7 +1053,7 @@ def _run_vessel_pipeline_locked(
             raise ValueError(f"GOVERNANCE_POLICY_VIOLATION: spec.governance.{gk} must be {req_val!r}")
     lock_payload = {
         "run_id": active_run_id,
-        "vessel_id": str(spec["vessel_id"]),
+        "vessel_id": safe_vid,
         "source_dxf_sha256": sha_before,
         "candidate_dxf_sha256": cand_dxf_sha,
         "audited_dwg_sha256": cand_dwg_sha,
@@ -993,6 +1084,13 @@ def _run_vessel_pipeline_locked(
         accore_exe=accore_exe,
         scratch_dir=out_dir / "native_receipt",
     )
+    cand_native_rcp = out_dir / "native_receipt" / "receipt.json"
+    if (not skip_autocad) and cand_native_rcp.exists():
+        nr_obj = json.loads(cand_native_rcp.read_text(encoding="utf-8"))
+        nr_obj["run_id"] = active_run_id
+        _atomic_write_text(cand_native_rcp, json.dumps(nr_obj, indent=2, ensure_ascii=False))
+        native_receipt_path = cand_native_rcp
+
     g10_13 = run_engineering_gates(
         dxf_path=dxf_path,
         source_map_path=smap_path,
@@ -1010,8 +1108,24 @@ def _run_vessel_pipeline_locked(
     )
     g14 = run_cross_zone_3d_consistency_gate(dxf_path=dxf_path, source_map_path=smap_path, spec=spec, loft=loft)
     g14_receipt = {"run_id": active_run_id, **g14}
+    validate_gate_receipt_schema(g14_receipt, def_name="G14_CROSS_ZONE_3D_CONSISTENCY")
     g14_path = out_dir / "G14_CROSS_ZONE_3D_CONSISTENCY.json"
-    g14_path.write_text(json.dumps(g14_receipt, indent=2, ensure_ascii=False), encoding="utf-8")
+    _atomic_write_text(g14_path, json.dumps(g14_receipt, indent=2, ensure_ascii=False))
+
+    cnc_audit_path = out_dir / "CNC_LABEL_AND_ARROW_AUDIT.json"
+    cnc_audit = audit_cnc_labels_and_arrows(
+        dxf_path=dxf_path,
+        source_map_path=smap_path,
+        spec=spec,
+        run_id=active_run_id,
+        out_path=cnc_audit_path,
+    )
+    if cnc_audit["status"] != "PASS":
+        raise RuntimeError(
+            "CNC_LABEL_AND_ARROW_AUDIT failed: "
+            f"labels={cnc_audit['label_failure_count']} chuan={cnc_audit['label_chuan_hit_count']} "
+            f"dn_missed={cnc_audit['dn_missed_identical_count']} arrows={cnc_audit['arrow_failure_count']}"
+        )
 
     zoom_pngs: list[Path] = []
     zoom_manifest_path: Path | None = None
@@ -1055,6 +1169,7 @@ def _run_vessel_pipeline_locked(
         oracle_path = out_dir / "NEGATIVE_ORACLE_CHECK.json"
         _atomic_write_text(oracle_path, json.dumps(oracle_rep, indent=2, ensure_ascii=False))
 
+    pilot_report_path = out_dir / "pilot_stage" / "PILOT_STAGE_REPORT.json"
     pre_handoff_targets = {
         "INTAKE_MANIFEST": out_dir / "INTAKE_MANIFEST.json",
         "SOURCE_HASH_MANIFEST": out_dir / "SOURCE_HASH_MANIFEST.json",
@@ -1064,9 +1179,15 @@ def _run_vessel_pipeline_locked(
         "SOURCE_MAP": smap_path,
         "PART_REGISTRY": reg_path,
         "BOM": bom_path,
+        "ENGINEERING_GATES_PRE_NATIVE": eng_pre_path,
         "FULLSHIP_BLIND_HASH_LOCK": lock_path,
         "G14_CROSS_ZONE_3D_CONSISTENCY": g14_path,
+        "CNC_LABEL_AND_ARROW_AUDIT": cnc_audit_path,
     }
+    if pilot_report.get("status") != "SKIPPED_NO_PILOT_STATIONS" and pilot_report_path.exists():
+        pre_handoff_targets["PILOT_STAGE_REPORT"] = pilot_report_path
+    if native_receipt_path is not None:
+        pre_handoff_targets["NATIVE_RECEIPT"] = native_receipt_path
     if zoom_manifest_path is not None:
         pre_handoff_targets["ZOOM_MANIFEST"] = zoom_manifest_path
     if delta_paths is not None:
@@ -1080,12 +1201,51 @@ def _run_vessel_pipeline_locked(
         if p.exists()
     }
 
+    g01_gates = g01_09.get("gates") or {}
+    native_verified_now = bool(
+        (not skip_autocad)
+        and (g01_gates.get("G04_LIVE_AUTOCAD_DIMLINEAR_SMOKE") or {}).get("status") == "PASS"
+        and (g01_gates.get("G05_NATIVE_AUTOCAD_AUDIT_AND_UTF8") or {}).get("native_audit_status") in ("PASS", "PASS_0_0")
+    )
+    pre_handoff_gates_ok = bool(
+        eng_pre["overall_pass"]
+        and g14_pre["status"] == "PASS"
+        and g01_09.get("overall_pass")
+        and g10_13.get("overall_pass")
+        and g14["status"] == "PASS"
+        and g00a["status"] == "PASS"
+        and g00b["status"] == "PASS"
+        and pilot_report.get("overall_pass", True)
+    )
+    stale_dwg_warn = bool(
+        (skip_autocad and dxf_path.with_suffix(".dwg").exists())
+        or (g01_gates.get("G09_CLAIM_LEVEL_MATRIX") or {}).get("stale_primary_dwg_warning")
+    )
+    if not pre_handoff_gates_ok:
+        level_a_status = "FAILED"
+        level_b_status = "FAILED"
+    elif native_verified_now:
+        level_a_status = "VERIFIED"
+        level_b_status = "IN_PROGRESS" if gap_buckets["QUARANTINABLE_GAP"] else "VERIFIED"
+    else:
+        level_a_status = "OFFLINE_PARTIAL_NATIVE_NOT_RUN"
+        level_b_status = "IN_PROGRESS"
+
     handoff_summary = {
         "run_id": active_run_id,
-        "vessel_id": str(spec["vessel_id"]),
+        "vessel_id": safe_vid,
+        "spec_sha256": spec["_meta"]["spec_sha256"],
+        "execution_mode": spec["_meta"]["execution_mode"],
+        "skip_autocad": bool(skip_autocad),
+        "native_verified": native_verified_now,
+        "pre_handoff_gates_ok": pre_handoff_gates_ok,
+        "stale_primary_dwg_warning": stale_dwg_warn,
         "candidate_dxf_path": str(dxf_path),
         "audited_dwg_path": str(dwg_path) if dwg_path else None,
         "source_dxf_path": str(source_dxf),
+        "engineering_gates_pre_native_path": str(eng_pre_path),
+        "pilot_stage_report_path": str(pilot_report_path) if "PILOT_STAGE_REPORT" in pre_handoff_targets else None,
+        "native_receipt_path": str(native_receipt_path) if native_receipt_path else None,
         "zoom_manifest_path": str(zoom_manifest_path) if zoom_manifest_path else None,
         "delta_json_path": str(delta_paths[0]) if delta_paths else None,
         "negative_oracle_path": str(oracle_path) if oracle_path else None,
@@ -1100,8 +1260,8 @@ def _run_vessel_pipeline_locked(
             "HANDOFF_OWNER": "dxf_builder_lib.marine.run_vessel_pipeline",
         },
         "release_levels": {
-            "LEVEL_A_REVIEW_CANDIDATE": "VERIFIED",
-            "LEVEL_B_ENGINEER_STYLE_REVIEW": "IN_PROGRESS" if gap_buckets["QUARANTINABLE_GAP"] else "VERIFIED",
+            "LEVEL_A_REVIEW_CANDIDATE": level_a_status,
+            "LEVEL_B_ENGINEER_STYLE_REVIEW": level_b_status,
             "LEVEL_C_FABRICATION_RELEASE": "HOLD",
         },
         "gap_counts_by_class": spec["_meta"]["gap_counts_by_class"],
@@ -1139,9 +1299,31 @@ def _run_vessel_pipeline_locked(
         allowed_roots=[out_dir],
         expected_view_hashes=zoom_view_hashes,
         expected_source_hashes={str(source_dxf): sha_before},
+        required_artifacts=tuple(coherence_targets.keys()),
     )
+    validate_gate_receipt_schema(g15, def_name="G15_ARTIFACT_SET_COHERENCE")
     g15_path = out_dir / "G15_ARTIFACT_SET_COHERENCE.json"
     _atomic_write_text(g15_path, json.dumps(g15, indent=2, ensure_ascii=False))
+
+    schema_receipt_payload = {
+        "run_id": active_run_id,
+        "validated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "spec_schema_path": str(SCHEMA_PATH_V2),
+        "spec_schema_sha256": sha256_file(SCHEMA_PATH_V2),
+        "receipt_schema_path": str(GATE_RECEIPTS_SCHEMA_PATH),
+        "receipt_schema_sha256": sha256_file(GATE_RECEIPTS_SCHEMA_PATH),
+        "root_oneof_enforced": True,
+        "vessel_spec_valid": True,
+        "vessel_spec_sha256": spec["_meta"]["spec_sha256"],
+        "receipt_checks": [
+            {"artifact": "SOURCE_HASH_MANIFEST", "schema_def": "G00A_INTAKE_AND_SOURCE_HASH", "valid": True, "missing_or_invalid": []},
+            {"artifact": "SPEC_COVERAGE_REPORT", "schema_def": "G00B_DESIGN_INVENTORY_COVERAGE", "valid": True, "missing_or_invalid": []},
+            {"artifact": "G14_CROSS_ZONE_3D_CONSISTENCY", "schema_def": "G14_CROSS_ZONE_3D_CONSISTENCY", "valid": True, "missing_or_invalid": []},
+            {"artifact": "G15_ARTIFACT_SET_COHERENCE", "schema_def": "G15_ARTIFACT_SET_COHERENCE", "valid": True, "missing_or_invalid": []},
+        ],
+        "all_valid": True,
+    }
+    _atomic_write_text(out_dir / "SCHEMA_VALIDATION_RECEIPT.json", json.dumps(schema_receipt_payload, indent=2))
 
     extra_gates = {
         "G00A_INTAKE_AND_SOURCE_HASH": g00a,
