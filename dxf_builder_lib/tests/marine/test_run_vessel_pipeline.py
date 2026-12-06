@@ -156,6 +156,32 @@ def test_sec01_sec02_sec05_int04_spec_and_zoom_confinement(tmp_path: Path) -> No
     with pytest.raises(ValueError, match="missing required keys"):
         load_and_validate_vessel_spec(bad_v2)
 
+    bad_lbl = json.loads(json.dumps(spec))
+    bad_lbl["fullship_config"]["part_labeling"] = {"shared_dn_label": ""}
+    with pytest.raises(ValueError, match="shared_dn_label"):
+        load_and_validate_vessel_spec(bad_lbl)
+
+    bad_clr = json.loads(json.dumps(spec))
+    bad_clr["fullship_config"]["part_labeling"] = {"edge_clearance_mm": -1.0}
+    with pytest.raises(ValueError, match="edge_clearance_mm"):
+        load_and_validate_vessel_spec(bad_clr)
+
+    # Render rotated & centered TEXT cleanly in zoom PNGs
+    rot_dxf = tmp_path / "rot_text.dxf"
+    rdoc = ezdxf.new("AC1021")
+    rmsp = rdoc.modelspace()
+    rmsp.add_lwpolyline([(100.0, 100.0), (280.0, 100.0), (280.0, 1200.0), (100.0, 1200.0)], close=True)
+    rmsp.add_text("58SN", dxfattribs={"height": 75.0, "rotation": 90.0, "halign": 1, "valign": 2, "insert": (190.0, 650.0), "align_point": (190.0, 650.0)})
+    rdoc.saveas(rot_dxf)
+    z_out = render_fullship_zoom_pngs(
+        rot_dxf,
+        {"3A_FRAMES": [0.0, 0.0, 400.0, 1300.0]},
+        tmp_path / "rot_zooms",
+        views=[{"name": "rot_test.png", "title": "ROT TEST", "bbox": [0.0, 0.0, 400.0, 1300.0]}],
+        run_id="R_ROT",
+    )
+    assert z_out["paths"][0].exists() and z_out["paths"][0].stat().st_size > 2000
+
 
 def test_sec06_dxfout_immutable_checked_fails_closed_on_nonzero_rc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     dwg = tmp_path / "cand.dwg"

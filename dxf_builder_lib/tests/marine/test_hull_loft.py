@@ -132,3 +132,18 @@ def test_hull_loft_builds_partial_wing_bulkhead_cleanly() -> None:
     assert abs(y1 - 3988.0) < 1e-2
     assert len(pbh["stiffener_lines"]) == 1  # only 2600 inside [2200..3000]
     assert count_polygon_self_intersections(pbh["polygon"]) == 0
+
+
+def test_hull_loft_rising_girder_preserves_min_web_height() -> None:
+    loft = HullStationLoft.from_station_curves(_make_synthetic_wedge_hull(), pitch_mm=500.0)
+    cd0 = loft.slice_longitudinal_girder(x_target=0.0, web_height_mm=500.0, flat_top_z=500.0)
+    assert len(cd0) == 1
+    assert cd0[0]["height_min_mm"] >= 500.0 - 1e-3
+    poly = cd0[0]["polygon"]
+    n_half = len(poly) // 2
+    # Rising keel station s=0 (y_bot=600) must rise to y_top=1100 instead of pinching flat at 500
+    assert abs(poly[0][1] - 600.0) < 1e-3
+    assert abs(poly[-1][1] - 1100.0) < 1e-3
+    # Flat midship station s=4 (y_bot=0) stays at flat_top_z=500
+    assert abs(poly[4][1] - 0.0) < 1e-3
+    assert abs(poly[n_half + (n_half - 1 - 4)][1] - 500.0) < 1e-3

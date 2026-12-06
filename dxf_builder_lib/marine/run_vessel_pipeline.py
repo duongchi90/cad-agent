@@ -64,7 +64,7 @@ def _default_run_id() -> str:
 
 
 def _load_scaled_font(size_px: int, cache: dict[int, Any]) -> Any:
-    s = max(9, min(42, int(size_px)))
+    s = max(7, min(42, int(size_px)))
     if s not in cache:
         try:
             cache[s] = ImageFont.truetype("arial.ttf", s)
@@ -250,8 +250,19 @@ def render_fullship_zoom_pngs(
             if ins is not None:
                 txt = (e.dxf.text if dt == "TEXT" else e.plain_text()).strip().replace("\n", " ")
                 dxf_h = float(e.dxf.get("height", 120.0)) if dt == "TEXT" else float(e.dxf.get("char_height", 120.0))
+                rot = float(e.dxf.get("rotation", 0.0) or 0.0)
+                if dt == "TEXT":
+                    ha = int(e.dxf.get("halign", 0) or 0)
+                    va = int(e.dxf.get("valign", 0) or 0)
+                    ap = getattr(e.dxf, "align_point", None)
+                    ax, ay = (float(ap.x), float(ap.y)) if ((ha != 0 or va != 0) and ap is not None) else (float(ins.x), float(ins.y))
+                else:
+                    att = int(e.dxf.get("attachment_point", 1) or 1)
+                    ha = {1: 0, 2: 1, 3: 2, 4: 0, 5: 1, 6: 2, 7: 0, 8: 1, 9: 2}.get(att, 0)
+                    va = {1: 3, 2: 3, 3: 3, 4: 2, 5: 2, 6: 2, 7: 1, 8: 1, 9: 1}.get(att, 3)
+                    ax, ay = float(ins.x), float(ins.y)
                 if txt:
-                    cached.append(("TEXT", col, False, (float(ins.x), float(ins.y), txt, dxf_h)))
+                    cached.append(("TEXT", col, False, (ax, ay, txt, dxf_h, rot, ha, va)))
         elif dt == "DIMENSION":
             try:
                 for ve in e.virtual_entities():
@@ -267,7 +278,7 @@ def render_fullship_zoom_pngs(
                             vtxt = ve.plain_text().strip().replace("\n", " ")
                             vh = float(ve.dxf.get("char_height", 90.0))
                             if vtxt:
-                                cached.append(("TEXT", (255, 255, 110), True, (float(vins.x), float(vins.y), vtxt, vh)))
+                                cached.append(("TEXT", (255, 255, 110), True, (float(vins.x), float(vins.y), vtxt, vh, 0.0, 1, 2)))
             except Exception:
                 pass
 
@@ -311,18 +322,30 @@ def render_fullship_zoom_pngs(
                 pxs = [_tp(px, py) for px, py in pts]
                 draw.line(pxs, fill=col, width=2 if flag else 1)
             elif kind == "TEXT":
-                tx, ty, txt, dxf_h = payload
+                tx, ty, txt, dxf_h, rot, ha, va = payload
                 if x0 <= tx <= x1 and y0 <= ty <= y1:
                     raw_px = dxf_h * sc
                     if is_overview and raw_px < 4.5:
                         continue
                     sx, sy = _tp(tx, ty)
-                    h_px = max(9, min(32, int(round(raw_px))))
+                    h_px = max(7, min(32, int(round(raw_px))))
                     fnt = _load_scaled_font(h_px, font_cache)
-                    # Draw full untruncated string centered vertically for DIM MTEXT or baseline for TEXT
-                    y_draw = sy - 0.5 * h_px if flag else sy - h_px
-                    x_draw = sx - 0.28 * len(txt) * h_px if flag else sx
-                    draw.text((x_draw, y_draw), txt, fill=col, font=fnt)
+                    tb = draw.textbbox((0, 0), txt, font=fnt)
+                    tw = max(1, tb[2] - tb[0])
+                    th = max(1, tb[3] - tb[1])
+                    rot_mod = rot % 360.0
+                    if abs(rot_mod) > 1.0 and abs(rot_mod - 360.0) > 1.0:
+                        timg = Image.new("RGBA", (tw + 6, th + 6), (0, 0, 0, 0))
+                        tdraw = ImageDraw.Draw(timg)
+                        tdraw.text((3 - tb[0], 3 - tb[1]), txt, fill=(*col, 255), font=fnt)
+                        rimg = timg.rotate(rot_mod, expand=True)
+                        rx = int(round(sx - 0.5 * rimg.width))
+                        ry = int(round(sy - 0.5 * rimg.height))
+                        img.paste(rimg, (rx, ry), rimg)
+                    else:
+                        x_draw = sx - 0.5 * tw if (ha == 1 or flag) else (sx - tw if ha == 2 else sx)
+                        y_draw = sy - 0.5 * th if (va == 2 or flag) else (sy if va == 3 else sy - th)
+                        draw.text((x_draw - tb[0], y_draw - tb[1]), txt, fill=col, font=fnt)
 
         if is_overview and zone_bboxes:
             for zn, zb in zone_bboxes.items():

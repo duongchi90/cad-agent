@@ -1202,6 +1202,32 @@ def run_cross_zone_3d_consistency_gate(
     dx3b = 0.0
     if "3B_LONGITUDINAL" in zone_bboxes:
         dx3b = float(zone_bboxes["3B_LONGITUDINAL"][0])
+    regimes_cfg = list(fcfg.get("regimes") or [])
+
+    def _regime_girder_xs(st_idx: int) -> list[float] | None:
+        for reg in regimes_cfg:
+            if int(reg["station_start"]) <= st_idx <= int(reg["station_end"]):
+                return [abs(float(x)) for x in (reg.get("girder_x_mm") or [])]
+        return None
+
+    dn_spans_by_st: dict[int, list[tuple[str, float, float]]] = collections.defaultdict(list)
+    for code, rec_s in by_code.items():
+        m_dn = _STATION_CODE_RE.match(code)
+        if not m_dn or not m_dn.group(2).startswith("DN-"):
+            continue
+        st_idx = int(m_dn.group(1))
+        org = station_origins.get(str(st_idx))
+        if not org:
+            continue
+        de = msp.entitydb.get(rec_s["handle"])
+        if de is None:
+            continue
+        dpts, _ = sample_lwpolyline_bulge_safe(de)
+        if not dpts:
+            continue
+        ox = float(org[0])
+        dn_spans_by_st[st_idx].append((code, min(p[0] - ox for p in dpts), max(p[0] - ox for p in dpts)))
+
     for gcfg in fcfg.get("longitudinal_girders") or []:
         gx = abs(float(gcfg["x_mm"]))
         gcode = str(gcfg["code"])
@@ -1209,6 +1235,15 @@ def run_cross_zone_3d_consistency_gate(
         if not cd_matching:
             mismatches.append({"check": "3B_CD_PRESENT", "code": gcode})
             continue
+        if gx > 1.0:
+            for st_idx in sorted(dn_spans_by_st.keys()):
+                reg_xs = _regime_girder_xs(st_idx)
+                if reg_xs is not None and not any(abs(rx - gx) <= 1.0 for rx in reg_xs):
+                    continue
+                for dc, dx0, dx1 in dn_spans_by_st[st_idx]:
+                    checks_performed += 1
+                    if dx0 < -gx - 6.0 and dx1 > -gx + 6.0:
+                        mismatches.append({"check": "3A_DN_CROSSES_3B_CD", "station": st_idx, "girder": gcode, "dn": dc})
         src_cd_runs = loft.slice_longitudinal_girder(
             x_target=gx,
             web_height_mm=float(gcfg.get("web_height_mm", 500.0)),
@@ -1223,21 +1258,6 @@ def run_cross_zone_3d_consistency_gate(
             spts, _ = sample_lwpolyline_bulge_safe(cent) if cent is not None else ([], [])
             if len(spts) < 4:
                 continue
-            for st_key, org in list(station_origins.items())[::10]:
-                st_idx = int(st_key)
-                ox = float(org[0])
-                if gx > 1.0:
-                    dn_codes = [c for c in by_code if c.startswith(f"FR_{st_idx:03d}-DN-")]
-                    for dc in dn_codes:
-                        de = msp.entitydb.get(by_code[dc]["handle"])
-                        if de is None:
-                            continue
-                        dpts, _ = sample_lwpolyline_bulge_safe(de)
-                        dx0 = min(p[0] - ox for p in dpts)
-                        dx1 = max(p[0] - ox for p in dpts)
-                        checks_performed += 1
-                        if dx0 < -gx - 6.0 and dx1 > -gx + 6.0:
-                            mismatches.append({"check": "3A_DN_CROSSES_3B_CD", "station": st_idx, "girder": gcode, "dn": dc})
             if ri < len(src_cd_runs):
                 srun = src_cd_runs[ri]
                 src_poly = srun["polygon"]

@@ -197,8 +197,8 @@ class HullStationLoft:
                 current = []
                 continue
 
-            if flat_top_z is not None and z_bot <= float(flat_top_z) - float(min_web_height_mm):
-                z_top = float(flat_top_z)
+            if flat_top_z is not None:
+                z_top = max(float(flat_top_z), z_bot + float(web_height_mm))
             else:
                 z_top = z_bot + float(web_height_mm)
             z_top = min(z_top, sec.y_max - float(deck_clearance_mm))

@@ -241,12 +241,39 @@ def load_and_validate_vessel_spec(path_or_dict: Path | str | dict[str, Any]) -> 
                     raise ValueError(f"VESSEL_SPEC v2 regimes[{r_idx}].{num_k} must be numeric")
             if not isinstance(reg["girder_x_mm"], list) or not all(_is_num(gx) for gx in reg["girder_x_mm"]):
                 raise ValueError(f"VESSEL_SPEC v2 regimes[{r_idx}].girder_x_mm must be numeric list")
+            if "side_split_offset_above_floor_mm" in reg and reg["side_split_offset_above_floor_mm"] is not None:
+                sv = reg["side_split_offset_above_floor_mm"]
+                if not _is_num(sv) or float(sv) <= 0.0:
+                    raise ValueError(
+                        f"VESSEL_SPEC v2 regimes[{r_idx}].side_split_offset_above_floor_mm must be finite > 0"
+                    )
         for obj_list_k in ("longitudinal_girders", "side_stringers", "bulkheads"):
             if not isinstance(fcfg[obj_list_k], list) or not all(isinstance(it, dict) for it in fcfg[obj_list_k]):
                 raise ValueError(f"VESSEL_SPEC v2 fullship_config.{obj_list_k} must be a list of objects")
         for opt_obj_list_k in ("datum_longitudinal_members", "witness_items"):
             if opt_obj_list_k in fcfg and (not isinstance(fcfg[opt_obj_list_k], list) or not all(isinstance(it, dict) for it in fcfg[opt_obj_list_k])):
                 raise ValueError(f"VESSEL_SPEC v2 fullship_config.{opt_obj_list_k} must be a list of objects")
+        if "part_labeling" in fcfg:
+            pl_cfg = fcfg["part_labeling"]
+            if not isinstance(pl_cfg, dict):
+                raise ValueError("VESSEL_SPEC v2 fullship_config.part_labeling must be an object")
+            if "enabled" in pl_cfg and not isinstance(pl_cfg["enabled"], bool):
+                raise ValueError("VESSEL_SPEC v2 fullship_config.part_labeling.enabled must be bool")
+            if "shared_dn_label" in pl_cfg:
+                sdl = pl_cfg["shared_dn_label"]
+                if not isinstance(sdl, str) or not sdl.strip() or len(sdl.strip()) > 24:
+                    raise ValueError("VESSEL_SPEC v2 fullship_config.part_labeling.shared_dn_label must be non-empty string (<=24 chars)")
+            for pl_nk in (
+                "dn_match_tol_mm",
+                "preferred_height_mm",
+                "min_height_mm",
+                "bulkhead_height_mm",
+                "strip_cd_height_mm",
+                "strip_sm_height_mm",
+                "edge_clearance_mm",
+            ):
+                if pl_nk in pl_cfg and (not _is_num(pl_cfg[pl_nk]) or float(pl_cfg[pl_nk]) <= 0.0):
+                    raise ValueError(f"VESSEL_SPEC v2 fullship_config.part_labeling.{pl_nk} must be finite > 0")
         if "pilot_stations" in fcfg and (not isinstance(fcfg["pilot_stations"], list) or not all(_is_int(s) for s in fcfg["pilot_stations"])):
             raise ValueError("VESSEL_SPEC v2 fullship_config.pilot_stations must be an integer list")
         if "source_witness_layers" in fcfg and (not isinstance(fcfg["source_witness_layers"], list) or not all(isinstance(s, str) and s.strip() for s in fcfg["source_witness_layers"])):

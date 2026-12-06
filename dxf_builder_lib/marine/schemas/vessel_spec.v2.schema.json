@@ -74,7 +74,11 @@
               "deck_beam_depth_mm",
               "deck_plate_thk_mm",
               "thk_tag"
-            ]
+            ],
+            "properties": {
+              "floor_mode": { "enum": ["FLAT", "HULL_PLUS_H", "MAX_FLAT_OR_HULL_PLUS_H"] },
+              "side_split_offset_above_floor_mm": { "type": "number", "exclusiveMinimum": 0 }
+            }
           }
         },
         "longitudinal_girders": { "type": "array" },
@@ -85,6 +89,20 @@
         "source_witness_layers": { "type": "array", "items": { "type": "string" } },
         "witness_items": { "type": "array" },
         "layout": { "type": "object" },
+        "part_labeling": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "shared_dn_label": { "type": "string", "minLength": 1, "maxLength": 24 },
+            "dn_match_tol_mm": { "type": "number", "exclusiveMinimum": 0 },
+            "preferred_height_mm": { "type": "number", "exclusiveMinimum": 0 },
+            "min_height_mm": { "type": "number", "exclusiveMinimum": 0 },
+            "bulkhead_height_mm": { "type": "number", "exclusiveMinimum": 0 },
+            "strip_cd_height_mm": { "type": "number", "exclusiveMinimum": 0 },
+            "strip_sm_height_mm": { "type": "number", "exclusiveMinimum": 0 },
+            "edge_clearance_mm": { "type": "number", "exclusiveMinimum": 0 }
+          }
+        },
         "zoom_views": {
           "type": "array",
           "items": {

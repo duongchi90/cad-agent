@@ -17,6 +17,7 @@ from dxf_builder_lib.marine import (
     run_engineering_gates,
     run_universal_cad_gates,
 )
+from dxf_builder_lib.marine.marine_primitives import interp_y_at_x, point_in_polygon
 
 
 def _make_v2_spec_and_loft() -> tuple[dict, HullStationLoft]:
@@ -320,3 +321,190 @@ def test_fullship_builder_propagates_gap_registry_to_affected_parts_and_bom(tmp_
     g14_bad = run_cross_zone_3d_consistency_gate(res["dxf_path"], bad_smap, spec, loft)
     assert g14_bad["status"] == "FAIL"
     assert any(m["check"] == "GAP_PROPAGATION_MISSING" and m["part_code"] == "BH_S6" for m in g14_bad["mismatches"])
+
+
+def test_fullship_builder_places_interior_labels_and_groups_identical_dn_parts(tmp_path: Path) -> None:
+    spec, loft = _make_v2_spec_and_loft()
+    src_dxf = _make_source_dxf_from_loft(loft, tmp_path / "lbl_src.dxf")
+    src_doc = ezdxf.readfile(src_dxf)
+    res = build_fullship_1to1(spec, loft, out_dir=tmp_path, run_id="TEST_LABELS", source_doc=src_doc)
+
+    doc = ezdxf.readfile(res["dxf_path"])
+    msp = doc.modelspace()
+    smap = json.loads(res["source_map_path"].read_text(encoding="utf-8"))
+    reg = json.loads(res["part_registry_path"].read_text(encoding="utf-8"))
+    bom = json.loads(res["bom_path"].read_text(encoding="utf-8"))
+
+    fab_recs = [r for r in smap["suon_parts"] if r["layer"] == "0"]
+    assert len(fab_recs) > 20
+    assert len(reg["parts"]) == len(smap["suon_parts"])
+
+    shared_dn_recs = []
+    unique_dn_recs = []
+    for rec in fab_recs:
+        lbl = rec.get("drawing_label", "")
+        lh = rec.get("label_handle", "")
+        assert lbl, f"Missing drawing_label on {rec['part_code']}"
+        assert lh, f"Missing label_handle on {rec['part_code']}"
+        tent = msp.entitydb.get(lh)
+        assert tent is not None and tent.dxftype() == "TEXT"
+        assert tent.dxf.layer == "chu"
+        assert tent.dxf.text == lbl
+        ha = int(tent.dxf.get("halign", 0) or 0)
+        va = int(tent.dxf.get("valign", 0) or 0)
+        ap = getattr(tent.dxf, "align_point", None)
+        pt = (float(ap.x), float(ap.y)) if ((ha != 0 or va != 0) and ap is not None) else (float(tent.dxf.insert.x), float(tent.dxf.insert.y))
+
+        pent = msp.entitydb.get(rec["handle"])
+        pts = [(float(p[0]), float(p[1])) for p in pent.get_points("xy")]
+        assert point_in_polygon(pt, pts), f"Label {lbl} ({pt}) outside contour {rec['part_code']}"
+
+        if "-DN-" in rec["part_code"]:
+            if int(rec.get("identical_group_count", 1)) >= 2:
+                shared_dn_recs.append(rec)
+                assert lbl == "DN"
+                assert str(rec.get("shape_group_id", "")).startswith("DN_STD_")
+            else:
+                unique_dn_recs.append(rec)
+                assert lbl != "DN" and "DN" in lbl
+
+    # Flat cargo stations (s=6..8) produce shared 'DN' plates while rising/tapered bays remain unique
+    assert len(shared_dn_recs) >= 6
+    assert res["labeled_part_count"] == len(fab_recs)
+    assert res["shared_dn_instance_count"] == len(shared_dn_recs)
+    assert isinstance(bom.get("grouped_summary"), list) and len(bom["grouped_summary"]) >= 2
+    dn_grp = next(g for g in bom["grouped_summary"] if g["drawing_label"] == "DN")
+    assert dn_grp["instance_count"] >= 2
+    assert dn_grp["total_qty"] == 2 * dn_grp["instance_count"]
+
+
+def test_er_rising_floor_preserves_inner_wall_and_regime_aware_g14(tmp_path: Path) -> None:
+    spec, _ = _make_v2_spec_and_loft()
+    curves: dict[int, list[tuple[float, float]]] = {}
+    for s in range(4):
+        xs_half = [i * 4050.0 / 6.0 for i in range(7)]
+        pts = [(x, 350.0 + 920.0 * (x / 4050.0) ** 2) for x in xs_half]
+        pts.extend([(4580.0, 1770.0), (5200.0, 2600.0), (5690.0, 5140.0)])
+        curves[s] = pts
+    loft = HullStationLoft.from_station_curves(curves, pitch_mm=500.0)
+
+    fcfg = spec["fullship_config"]
+    fcfg["regimes"] = [
+        {
+            "regime_id": "ER",
+            "station_start": 0,
+            "station_end": 3,
+            "floor_mode": "HULL_PLUS_H",
+            "floor_height_mm": 500.0,
+            "girder_x_mm": [0.0, 2325.0],
+            "inner_wall_x_mm": 4050.0,
+            "side_split_offset_above_floor_mm": 350.0,
+            "deck_beam_depth_mm": 180.0,
+            "deck_plate_thk_mm": 8.0,
+            "side_depth_mm": 180.0,
+            "thk_tag": "s8",
+            "thk_mm": 8.0,
+        }
+    ]
+    fcfg["longitudinal_girders"] = [
+        {"code": "CD0", "x_mm": 0.0, "web_height_mm": 500.0, "flat_top_z": 500.0, "thk_tag": "s8", "thk_mm": 8.0},
+        {"code": "CD1", "x_mm": 775.0, "web_height_mm": 500.0, "flat_top_z": 500.0, "thk_tag": "s8", "thk_mm": 8.0},
+        {"code": "CD3", "x_mm": 2325.0, "web_height_mm": 500.0, "flat_top_z": 500.0, "thk_tag": "s8", "thk_mm": 8.0},
+    ]
+    fcfg["side_stringers"] = [{"code": "SM2", "z_mm": 2500.0, "web_width_mm": 180.0, "thk_tag": "s8", "thk_mm": 8.0}]
+    fcfg["bulkheads"] = [{"code": "BH_S0", "station_index": 0, "deck_plate_offset_mm": 8.0, "mirror_full_breadth": True, "stiffener_x_positions": [2325.0], "thk_tag": "s8"}]
+    fcfg["layout"] = {"frame_cols": 4, "frame_cell_w": 9200.0, "frame_cell_h": 8600.0, "dim_stations": [1]}
+
+    src_dxf = _make_source_dxf_from_loft(loft, tmp_path / "er_src.dxf")
+    src_doc = ezdxf.readfile(src_dxf)
+    res = build_fullship_1to1(spec, loft, out_dir=tmp_path, run_id="TEST_ER_WALL", source_doc=src_doc)
+    doc = ezdxf.readfile(res["dxf_path"])
+    smap = json.loads(res["source_map_path"].read_text(encoding="utf-8"))
+    ox, oy = smap["station_origins"]["1"]
+    by_code = {r["part_code"]: r for r in smap["suon_parts"]}
+
+    dn1_pts = [(p[0] - ox, p[1] - oy) for p in doc.entitydb.get(by_code["FR_001-DN-1"]["handle"]).get_points("xy")]
+    dn2_pts = [(p[0] - ox, p[1] - oy) for p in doc.entitydb.get(by_code["FR_001-DN-2"]["handle"]).get_points("xy")]
+    sn1_pts = [(p[0] - ox, p[1] - oy) for p in doc.entitydb.get(by_code["FR_001-SN1"]["handle"]).get_points("xy")]
+    bm_pts = [(p[0] - ox, p[1] - oy) for p in doc.entitydb.get(by_code["FR_001-BM"]["handle"]).get_points("xy")]
+
+    assert abs(min(p[0] for p in dn1_pts) - (-2321.0)) <= 1.0
+    assert abs(max(p[0] for p in dn1_pts) - 0.0) <= 1.0
+    assert abs(max(p[0] for p in dn2_pts) - (-2329.0)) <= 1.0
+    assert abs(min(p[0] for p in dn2_pts) - (-4050.0)) <= 1.0
+    hull_port = [(-px, py) for px, py in loft.sections[1].pts]
+    exp_top_4050 = interp_y_at_x(hull_port, -4050.0) + 500.0
+    edge_4050_y = max(p[1] for p in dn2_pts if abs(p[0] - (-4050.0)) <= 1.0)
+    assert abs(edge_4050_y - exp_top_4050) <= 1.0
+    assert abs(max(p[0] for p in sn1_pts) - (-4050.0)) <= 1.0
+    assert abs(max(p[0] for p in bm_pts) - (-4050.0)) <= 1.0
+
+    eng = run_engineering_gates(
+        dxf_path=res["dxf_path"],
+        source_map_path=res["source_map_path"],
+        part_registry_path=res["part_registry_path"],
+        bom_path=res["bom_path"],
+        profile="LS70_2615SD_ENGINEER",
+        source_scale_check_dxf=src_dxf,
+        source_doc=src_doc,
+        spec=spec,
+        min_closed_contours=10,
+        min_group_counts={"3A_FRAMES": 10},
+        min_total_dims=4,
+        min_dims_per_zone={"3A_FRAMES": 2},
+        require_native_dwg_handles=False,
+    )
+    assert eng["overall_pass"] is True, eng
+    g14 = run_cross_zone_3d_consistency_gate(res["dxf_path"], res["source_map_path"], spec, loft)
+    assert g14["status"] == "PASS", g14
+
+    # Adding CD1 at x=775 into ER.girder_x_mm without resplitting DN must fail G14!
+    spec_bad = json.loads(json.dumps(spec))
+    spec_bad["fullship_config"]["regimes"][0]["girder_x_mm"] = [0.0, 775.0, 2325.0]
+    g14_bad = run_cross_zone_3d_consistency_gate(res["dxf_path"], res["source_map_path"], spec_bad, loft)
+    assert g14_bad["status"] == "FAIL"
+    assert any(m["check"] == "3A_DN_CROSSES_3B_CD" and m["girder"] == "CD1" for m in g14_bad["mismatches"])
+
+
+def test_max_flat_or_hull_plus_h_transitions_smoothly_from_rising_to_flat(tmp_path: Path) -> None:
+    spec, _ = _make_v2_spec_and_loft()
+    curves = {
+        0: [(0.0, 20.0), (2325.0, 80.0), (3100.0, 155.0), (4650.0, 710.0), (5400.0, 1600.0), (5880.0, 5020.0)],
+        1: [(0.0, 0.0), (4800.0, 0.0), (5700.0, 600.0), (6000.0, 1200.0), (6000.0, 4860.0)],
+    }
+    loft = HullStationLoft.from_station_curves(curves, pitch_mm=500.0)
+    fcfg = spec["fullship_config"]
+    fcfg["regimes"] = [
+        {
+            "regime_id": "CARGO",
+            "station_start": 0,
+            "station_end": 1,
+            "floor_mode": "MAX_FLAT_OR_HULL_PLUS_H",
+            "floor_height_mm": 500.0,
+            "girder_x_mm": [0.0, 775.0, 1550.0, 2325.0, 3100.0, 3875.0],
+            "inner_wall_x_mm": 4650.0,
+            "deck_beam_depth_mm": 180.0,
+            "deck_plate_thk_mm": 12.0,
+            "side_depth_mm": 180.0,
+            "thk_tag": "s8",
+            "thk_mm": 8.0,
+        }
+    ]
+    fcfg["longitudinal_girders"] = [{"code": "CD0", "x_mm": 0.0, "web_height_mm": 500.0, "flat_top_z": 500.0, "thk_tag": "s8"}]
+    fcfg["side_stringers"] = [{"code": "SM1", "z_mm": 2000.0, "web_width_mm": 180.0, "thk_tag": "s8"}]
+    fcfg["bulkheads"] = [{"code": "BH_S1", "station_index": 1, "deck_plate_offset_mm": 12.0, "mirror_full_breadth": True, "thk_tag": "s8"}]
+    fcfg["layout"] = {"frame_cols": 2, "frame_cell_w": 9200.0, "frame_cell_h": 8600.0, "dim_stations": [0, 1]}
+
+    res = build_fullship_1to1(spec, loft, out_dir=tmp_path, run_id="TEST_MAX_FLAT")
+    doc = ezdxf.readfile(res["dxf_path"])
+    smap = json.loads(res["source_map_path"].read_text(encoding="utf-8"))
+    by_code = {r["part_code"]: r for r in smap["suon_parts"]}
+
+    ox0, oy0 = smap["station_origins"]["0"]
+    dn0_out = [(p[0] - ox0, p[1] - oy0) for p in doc.entitydb.get(by_code["FR_000-DN-6"]["handle"]).get_points("xy")]
+    assert abs(min(p[0] for p in dn0_out) - (-4650.0)) <= 1.0
+    assert max(p[1] for p in dn0_out) > 1200.0
+
+    ox1, oy1 = smap["station_origins"]["1"]
+    dn1_out = [(p[0] - ox1, p[1] - oy1) for p in doc.entitydb.get(by_code["FR_001-DN-6"]["handle"]).get_points("xy")]
+    assert abs(max(p[1] for p in dn1_out) - 500.0) <= 1.0
