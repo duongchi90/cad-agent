@@ -1,0 +1,196 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "vessel_spec.v2.schema.json",
+  "title": "Marine CAD VESSEL_SPEC v2 (Full-Ship 1:1 Extension)",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_version",
+    "vessel_id",
+    "spec_version",
+    "handover_status",
+    "governance",
+    "station_regimes",
+    "material_face_rules",
+    "thickness_and_profiles",
+    "cutouts_and_strips",
+    "plate_extraction",
+    "presentation_profile",
+    "source_binding",
+    "qcvn_matrix",
+    "provenance_policy",
+    "open_gap_policy",
+    "station_edge_cases",
+    "fullship_config"
+  ],
+  "properties": {
+    "schema_version": { "const": "2.0.0" },
+    "vessel_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+      "not": { "pattern": "\\.\\." }
+    },
+    "spec_version": { "type": "string", "minLength": 1 },
+    "handover_status": { "enum": ["PARTIAL", "VERIFIED_COMPLETE"] },
+    "governance": {
+      "type": "object",
+      "required": ["MARINE", "CNC", "HOLDOUT", "OUTPUT"],
+      "properties": {
+        "MARINE": { "const": "NOT_ADMITTED" },
+        "CNC": { "const": "HOLD" },
+        "HOLDOUT": { "const": "SEALED" },
+        "OUTPUT": { "const": "REVIEW_ONLY" }
+      }
+    },
+    "presentation_profile": {
+      "type": "object",
+      "required": ["profile_id"],
+      "properties": {
+        "profile_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" }
+      }
+    },
+    "fullship_config": {
+      "type": "object",
+      "required": [
+        "pitch_mm",
+        "cl_x",
+        "regimes",
+        "longitudinal_girders",
+        "side_stringers",
+        "bulkheads"
+      ],
+      "properties": {
+        "pitch_mm": { "type": "number", "exclusiveMinimum": 0 },
+        "cl_x": { "type": "number" },
+        "regimes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "regime_id",
+              "station_start",
+              "station_end",
+              "floor_mode",
+              "floor_height_mm",
+              "girder_x_mm",
+              "inner_wall_x_mm",
+              "deck_beam_depth_mm",
+              "deck_plate_thk_mm",
+              "thk_tag"
+            ],
+            "properties": {
+              "floor_mode": { "enum": ["FLAT", "HULL_PLUS_H", "MAX_FLAT_OR_HULL_PLUS_H"] },
+              "side_split_offset_above_floor_mm": { "type": "number", "exclusiveMinimum": 0 }
+            }
+          }
+        },
+        "longitudinal_girders": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "drawing_label": { "type": "string", "minLength": 1, "maxLength": 24 }
+            }
+          }
+        },
+        "datum_longitudinal_members": { "type": "array" },
+        "side_stringers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "drawing_label": { "type": "string", "minLength": 1, "maxLength": 24 },
+              "scantling_source_status": { "type": "string", "minLength": 1, "maxLength": 80 },
+              "profile_callout": { "type": "string", "minLength": 1, "maxLength": 80 }
+            }
+          }
+        },
+        "bulkheads": { "type": "array" },
+        "pilot_stations": { "type": "array", "items": { "type": "integer" } },
+        "source_witness_layers": { "type": "array", "items": { "type": "string" } },
+        "witness_items": { "type": "array" },
+        "layout": { "type": "object" },
+        "part_labeling": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "shared_dn_label": { "type": "string", "minLength": 1, "maxLength": 24 },
+            "dn_match_tol_mm": { "type": "number", "exclusiveMinimum": 0 },
+            "preferred_height_mm": { "type": "number", "exclusiveMinimum": 0 },
+            "min_height_mm": { "type": "number", "exclusiveMinimum": 0 },
+            "bulkhead_height_mm": { "type": "number", "exclusiveMinimum": 0 },
+            "strip_cd_height_mm": { "type": "number", "exclusiveMinimum": 0 },
+            "strip_sm_height_mm": { "type": "number", "exclusiveMinimum": 0 },
+            "edge_clearance_mm": { "type": "number", "exclusiveMinimum": 0 },
+            "station_separator": { "type": "string", "maxLength": 4 },
+            "single_sn_index_one": { "type": "boolean" },
+            "single_dn_index_one": { "type": "boolean" },
+            "girder_label_prefix": { "type": "string", "maxLength": 16 },
+            "strip_label_mode": { "enum": ["INTERIOR", "OUTSIDE_WITH_LEADER"] },
+            "orientation_arrow": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "arm_len_mm": { "type": "number", "exclusiveMinimum": 0 },
+                "bulkhead_arm_len_mm": { "type": "number", "exclusiveMinimum": 0 },
+                "strip_arm_len_mm": { "type": "number", "exclusiveMinimum": 0 },
+                "min_arm_len_mm": { "type": "number", "exclusiveMinimum": 0 },
+                "gap_mm": { "type": "number", "minimum": 0 },
+                "color": { "type": "integer", "minimum": 1, "maximum": 255 }
+              }
+            }
+          }
+        },
+        "zoom_views": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "title", "stations"],
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.png$",
+                "not": { "pattern": "\\.\\." }
+              },
+              "title": { "type": "string", "minLength": 1 },
+              "stations": { "type": "array", "minItems": 1, "items": { "type": "integer" } }
+            }
+          }
+        }
+      }
+    },
+    "execution_mode_config": {
+      "type": "object",
+      "required": ["execution_mode", "style_reference_policy", "answer_layer_policy", "cross_vessel_geometry_policy"],
+      "properties": {
+        "execution_mode": { "enum": ["BLIND_BENCHMARK", "PRODUCTION_WITH_REF"] },
+        "style_reference_policy": { "enum": ["PRESENTATION_ONLY", "GEOMETRY_AND_STYLE"] },
+        "answer_layer_policy": { "enum": ["LOCKED_UNTIL_HASH", "APPROVED_REF_ONLY"] },
+        "cross_vessel_geometry_policy": { "enum": ["FORBIDDEN", "PROFILE_APPROVED"] },
+        "sealed_answer_layers": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "gap_registry": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "gap_id",
+          "gap_class",
+          "blocking_effect",
+          "affected_parts",
+          "allowed_release_level",
+          "required_source",
+          "resolution_owner"
+        ],
+        "properties": {
+          "gap_class": { "enum": ["BLOCKING_GAP", "QUARANTINABLE_GAP", "DOCUMENTATION_GAP"] }
+        }
+      }
+    }
+  }
+}

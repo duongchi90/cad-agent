@@ -23,7 +23,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import ezdxf
 from ezdxf.math import bulge_to_arc
@@ -117,6 +117,9 @@ _QUARANTINE_TOKENS = (
 )
 
 
+_SAFE_PROFILE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}(?:\.json)?$")
+
+
 def sha256_file(path: Path) -> str:
     """Return SHA-256 hex digest of a file."""
     h = hashlib.sha256()
@@ -126,8 +129,13 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def load_profile(profile: str | Path | dict[str, Any] | None = None) -> dict[str, Any]:
+def load_profile(
+    profile: str | Path | dict[str, Any] | None = None,
+    *,
+    allow_external_profile_path: bool = False,
+) -> dict[str, Any]:
     """Load and normalize a Tier-2 Drawing Profile JSON merged with GENERIC_MARINE_2D defaults."""
+    profiles_root = PROFILES_DIR.resolve()
     base_path = PROFILES_DIR / "generic_marine_2d.json"
     base_data: dict[str, Any] = json.loads(base_path.read_text(encoding="utf-8")) if base_path.exists() else {}
     if profile is None:
@@ -136,17 +144,46 @@ def load_profile(profile: str | Path | dict[str, Any] | None = None) -> dict[str
         merged = dict(base_data)
         merged.update(profile)
         return merged
-    p_cand = Path(profile)
-    if p_cand.is_file():
-        loaded = json.loads(p_cand.read_text(encoding="utf-8"))
+
+    raw_str = str(profile).strip()
+    is_path_like = isinstance(profile, Path) or any(ch in raw_str for ch in ("/", "\\", ":")) or ".." in raw_str
+    if allow_external_profile_path and is_path_like:
+        p_cand = Path(profile)
+        if p_cand.is_file():
+            loaded = json.loads(p_cand.read_text(encoding="utf-8"))
+            merged = dict(base_data)
+            merged.update(loaded)
+            return merged
+        raise FileNotFoundError(f"Profile path not found: {profile!r}")
+
+    if is_path_like:
+        p_cand = Path(profile)
+        try:
+            p_resolved = p_cand.resolve()
+        except OSError as exc:
+            raise ValueError(f"UNTRUSTED_PROFILE_PATH_FORBIDDEN: {profile!r}") from exc
+        if (
+            p_cand.is_symlink()
+            or p_resolved.parent != profiles_root
+            or p_resolved.suffix.lower() != ".json"
+            or not p_resolved.is_file()
+        ):
+            raise ValueError(
+                f"UNTRUSTED_PROFILE_PATH_FORBIDDEN: {profile!r} (must be a bundled profile id under {PROFILES_DIR})"
+            )
+        loaded = json.loads(p_resolved.read_text(encoding="utf-8"))
         merged = dict(base_data)
         merged.update(loaded)
         return merged
-    norm = str(profile).strip().lower()
-    if not norm.endswith(".json"):
-        norm_json = PROFILES_DIR / f"{norm}.json"
-    else:
-        norm_json = PROFILES_DIR / norm
+
+    if not _SAFE_PROFILE_ID_RE.fullmatch(raw_str):
+        raise ValueError(f"UNTRUSTED_PROFILE_PATH_FORBIDDEN: invalid profile id {profile!r}")
+    norm = raw_str.lower()
+    norm_name = norm if norm.endswith(".json") else f"{norm}.json"
+    cand_in_dir = PROFILES_DIR / norm_name
+    norm_json = cand_in_dir.resolve()
+    if norm_json.parent != profiles_root or cand_in_dir.is_symlink():
+        raise ValueError(f"UNTRUSTED_PROFILE_PATH_FORBIDDEN: {profile!r}")
     if norm_json.is_file():
         loaded = json.loads(norm_json.read_text(encoding="utf-8"))
         merged = dict(base_data)
@@ -354,26 +391,43 @@ def verify_concave_notches(
     }
 
 
+def _canonical_lwpolyline_xyb(
+    entity: Any,
+    *,
+    coord_ndigits: int = 2,
+    bulge_ndigits: int = 5,
+) -> tuple[tuple[float, float, float], ...]:
+    """Return cyclic-canonical (x, y, bulge) tuple preserving vertex order and signed bulges."""
+    raw = [(float(x), float(y), float(b)) for x, y, b in entity.get_points("xyb")]
+    closed = bool(entity.closed)
+    if closed and len(raw) >= 2 and math.hypot(raw[-1][0] - raw[0][0], raw[-1][1] - raw[0][1]) <= 1e-6:
+        raw.pop()
+    q = [
+        (
+            round(px, coord_ndigits) + 0.0,
+            round(py, coord_ndigits) + 0.0,
+            round(pb, bulge_ndigits) + 0.0,
+        )
+        for px, py, pb in raw
+    ]
+    if closed and len(q) > 1:
+        min_idx = min(range(len(q)), key=lambda i: q[i:] + q[:i])
+        q = q[min_idx:] + q[:min_idx]
+    return tuple(q)
+
+
 def compute_geometry_fingerprint(entity: Any) -> str:
-    """Return deterministic 16-hex SHA-256 fingerprint independent of mutable CAD handles."""
+    """Return deterministic 16-hex SHA-256 fingerprint preserving vertex order & signed bulges."""
     dt = entity.dxftype()
     layer = str(entity.dxf.get("layer", ""))
     payload: list[Any] = [dt, layer]
     if dt == "LWPOLYLINE":
-        pts = list(entity.get_points("xy"))
-        if pts:
-            xs = [float(p[0]) for p in pts]
-            ys = [float(p[1]) for p in pts]
-            payload.extend([
-                bool(entity.closed),
-                len(pts),
-                round(min(xs), 1),
-                round(min(ys), 1),
-                round(max(xs), 1),
-                round(max(ys), 1),
-                round(sum(xs) / len(xs), 1),
-                round(sum(ys) / len(ys), 1),
-            ])
+        q_xyb = _canonical_lwpolyline_xyb(entity, coord_ndigits=1, bulge_ndigits=4)
+        payload.extend([
+            bool(entity.closed),
+            len(q_xyb),
+            [list(t) for t in q_xyb],
+        ])
     elif dt == "LINE":
         p0 = (round(float(entity.dxf.start.x), 1), round(float(entity.dxf.start.y), 1))
         p1 = (round(float(entity.dxf.end.x), 1), round(float(entity.dxf.end.y), 1))
@@ -413,6 +467,219 @@ def extract_dstyle_overrides(dim_ent: Any) -> dict[int, Any]:
     return out
 
 
+def assert_no_source_path_alias(
+    source_files: Sequence[Path],
+    write_targets: Sequence[Path | None] = (),
+    write_dirs: Sequence[Path | None] = (),
+) -> None:
+    """Reject resolved/samefile aliasing between immutable sources and writable outputs/scratch dirs."""
+    src_resolved: list[tuple[Path, str, Path]] = []
+    for sf in source_files:
+        p = Path(sf)
+        rp = p.resolve()
+        src_resolved.append((p, os.path.normcase(str(rp)), rp))
+    if not src_resolved:
+        return
+
+    for wt in write_targets:
+        if wt is None:
+            continue
+        wp = Path(wt)
+        wrp = wp.resolve()
+        w_norm = os.path.normcase(str(wrp))
+        for orig_s, s_norm, _ in src_resolved:
+            if w_norm == s_norm:
+                raise ValueError(f"SOURCE_PATH_ALIAS_FORBIDDEN: write target {wp} aliases immutable source {orig_s}")
+            if wp.exists() and orig_s.exists():
+                try:
+                    if os.path.samefile(wp, orig_s):
+                        raise ValueError(f"SOURCE_PATH_ALIAS_FORBIDDEN: samefile alias {wp} == {orig_s}")
+                except OSError:
+                    pass
+
+    for wd in write_dirs:
+        if wd is None:
+            continue
+        wdr = Path(wd).resolve()
+        wd_norm = os.path.normcase(str(wdr))
+        for orig_s, s_norm, s_rp in src_resolved:
+            if wd_norm == s_norm or any(wd_norm == os.path.normcase(str(anc)) for anc in s_rp.parents):
+                raise ValueError(
+                    f"SOURCE_PATH_ALIAS_FORBIDDEN: writable directory {wd} overlaps immutable source {orig_s}"
+                )
+
+
+def _extract_fab_contour_items(
+    doc: ezdxf.document.Drawing,
+    fab_layers: set[str],
+) -> list[tuple[str, str, bool, list[tuple[float, float, float]]]]:
+    items: list[tuple[str, str, bool, list[tuple[float, float, float]]]] = []
+    for ent in doc.modelspace().query("LWPOLYLINE"):
+        layer = str(ent.dxf.get("layer", ""))
+        if fab_layers and layer not in fab_layers:
+            continue
+        closed = bool(ent.closed)
+        raw_xyb = [(float(x), float(y), float(b)) for x, y, b in ent.get_points("xyb")]
+        if closed and len(raw_xyb) >= 2 and math.hypot(raw_xyb[-1][0] - raw_xyb[0][0], raw_xyb[-1][1] - raw_xyb[0][1]) <= 1e-6:
+            raw_xyb.pop()
+        canon_xyb = _canonical_lwpolyline_xyb(ent, coord_ndigits=2, bulge_ndigits=5)
+        digest = hashlib.sha256(
+            json.dumps([layer, closed, [list(t) for t in canon_xyb]], separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        items.append((digest, layer, closed, raw_xyb))
+    return items
+
+
+def reconcile_native_dxf_docs(
+    candidate_doc: ezdxf.document.Drawing,
+    target_doc: ezdxf.document.Drawing,
+    *,
+    fab_layers: Sequence[str] | set[str] = (),
+    expected_dim_delta: int = 0,
+    source_dxf_sha256: str = "",
+    dwg_input_sha256: str = "",
+    output_dxf_sha256: str = "",
+    peer_audit_output_sha256: str | None = None,
+    require_distinct_from_audit: bool = False,
+    coord_tol_mm: float = 0.02,
+    bulge_tol: float = 1e-4,
+) -> dict[str, Any]:
+    """Independently reconcile candidate DXF ordered signed-bulge contours & DIMENSION delta against native DXFOUT."""
+    fab_set = set(fab_layers)
+    cand_items = _extract_fab_contour_items(candidate_doc, fab_set)
+    tgt_items = _extract_fab_contour_items(target_doc, fab_set)
+
+    cand_fp_digest = hashlib.sha256(
+        "\n".join(sorted(it[0] for it in cand_items)).encode("utf-8")
+    ).hexdigest()
+    tgt_fp_digest = hashlib.sha256(
+        "\n".join(sorted(it[0] for it in tgt_items)).encode("utf-8")
+    ).hexdigest()
+
+    tgt_by_digest: dict[str, list[int]] = collections.defaultdict(list)
+    for ti, item in enumerate(tgt_items):
+        tgt_by_digest[item[0]].append(ti)
+
+    used_tgt: set[int] = set()
+    unmatched_cand: list[tuple[str, str, bool, list[tuple[float, float, float]]]] = []
+    for item in cand_items:
+        bucket = tgt_by_digest.get(item[0])
+        if bucket:
+            used_tgt.add(bucket.pop())
+        else:
+            unmatched_cand.append(item)
+
+    def _ordered_xyb_match(
+        c_xyb: list[tuple[float, float, float]],
+        t_xyb: list[tuple[float, float, float]],
+        closed: bool,
+    ) -> bool:
+        n = len(c_xyb)
+        if n != len(t_xyb):
+            return False
+        if n == 0:
+            return True
+        shifts = range(n) if closed else (0,)
+        for sh in shifts:
+            ok_shift = True
+            for k in range(n):
+                ca = c_xyb[k]
+                tb = t_xyb[(k + sh) % n]
+                if abs(ca[0] - tb[0]) + abs(ca[1] - tb[1]) > coord_tol_mm or abs(ca[2] - tb[2]) > bulge_tol:
+                    ok_shift = False
+                    break
+            if ok_shift:
+                return True
+        return False
+
+    rem_tgt = [i for i in range(len(tgt_items)) if i not in used_tgt]
+    still_unmatched = 0
+    for _, c_lay, c_closed, c_xyb in unmatched_cand:
+        matched_idx: int | None = None
+        for r_pos, ti in enumerate(rem_tgt):
+            _, t_lay, t_closed, t_xyb = tgt_items[ti]
+            if t_lay != c_lay or t_closed != c_closed or len(t_xyb) != len(c_xyb):
+                continue
+            if _ordered_xyb_match(c_xyb, t_xyb, c_closed):
+                matched_idx = r_pos
+                break
+        if matched_idx is not None:
+            rem_tgt.pop(matched_idx)
+        else:
+            still_unmatched += 1
+
+    unmatched_count = still_unmatched + len(rem_tgt)
+    cand_dim_count = sum(1 for _ in candidate_doc.modelspace().query("DIMENSION"))
+    tgt_dim_count = sum(1 for _ in target_doc.modelspace().query("DIMENSION"))
+    dim_delta = tgt_dim_count - cand_dim_count
+
+    contours_ok = len(cand_items) == len(tgt_items) and unmatched_count == 0
+    dim_ok = dim_delta == int(expected_dim_delta)
+    distinct_ok = (not require_distinct_from_audit) or (
+        bool(peer_audit_output_sha256)
+        and bool(output_dxf_sha256)
+        and output_dxf_sha256 != peer_audit_output_sha256
+    )
+    hashes_present = bool(source_dxf_sha256) and bool(dwg_input_sha256) and bool(output_dxf_sha256)
+    status = "VERIFIED" if (contours_ok and dim_ok and distinct_ok and hashes_present) else "FAILED"
+    return {
+        "status": status,
+        "source_dxf_sha256": source_dxf_sha256,
+        "dwg_input_sha256": dwg_input_sha256,
+        "output_dxf_sha256": output_dxf_sha256,
+        "candidate_fab_count": len(cand_items),
+        "target_fab_count": len(tgt_items),
+        "unmatched_fab_count": unmatched_count,
+        "fab_contours_reconciled": contours_ok,
+        "ordered_signed_bulge_verified": contours_ok,
+        "candidate_fab_fp_digest": cand_fp_digest,
+        "target_fab_fp_digest": tgt_fp_digest,
+        "candidate_dim_count": cand_dim_count,
+        "target_dim_count": tgt_dim_count,
+        "expected_dim_delta": int(expected_dim_delta),
+        "dim_delta": dim_delta,
+        "distinct_from_audit_dxf": distinct_ok,
+    }
+
+
+def _receipt_native_execution_ok(
+    receipt: dict[str, Any] | None,
+    *,
+    require_reconciliation: bool = False,
+    expect_live_dim_delta: int | None = None,
+) -> bool:
+    """Return True only when native receipt proves immutability, exit_code==0, output_sha256, and optional reconciliation."""
+    if not _receipt_input_immutable(receipt):
+        return False
+    assert receipt is not None
+    if receipt.get("exit_code") != 0:
+        return False
+    out_sha = receipt.get("output_sha256")
+    if not isinstance(out_sha, str) or not out_sha.strip():
+        return False
+    if not require_reconciliation:
+        return True
+    rec = receipt.get("reconciliation")
+    if not isinstance(rec, dict) or rec.get("status") != "VERIFIED":
+        return False
+    if rec.get("fab_contours_reconciled") is not True:
+        return False
+    if rec.get("ordered_signed_bulge_verified") is not True:
+        return False
+    if rec.get("dwg_input_sha256") != receipt.get("input_sha256"):
+        return False
+    if rec.get("output_dxf_sha256") != out_sha:
+        return False
+    if not rec.get("source_dxf_sha256"):
+        return False
+    if expect_live_dim_delta is not None:
+        if rec.get("dim_delta") != expect_live_dim_delta:
+            return False
+        if expect_live_dim_delta != 0 and rec.get("distinct_from_audit_dxf") is not True:
+            return False
+    return True
+
+
 def save_and_audit_dwg_autocad(
     dxf_path: Path,
     dwg_candidates: list[Path],
@@ -420,10 +687,17 @@ def save_and_audit_dwg_autocad(
     active_layer: str = "Dim",
     accore_exe: Path = ACCORE_DEFAULT,
     scratch_dir: Path | None = None,
+    protected_sources: Sequence[Path] = (),
 ) -> dict[str, Any]:
     """Restore & apply dimstyle across all DIMENSIONs, run AUDIT 0/0, and save DWG with lock fallback."""
+    guard_sources = [dxf_path] + list(protected_sources)
+    assert_no_source_path_alias(
+        guard_sources,
+        write_targets=list(dwg_candidates) + ([scratch_dir / "audit_apply_save.scr"] if scratch_dir else []),
+        write_dirs=[scratch_dir] if scratch_dir is not None else (),
+    )
     if not accore_exe.exists():
-        return {"audit_status": "ACCORE_NOT_FOUND", "dwg_path": None, "dwg_lock_fallback": False, "dwg_sha256": None}
+        return {"audit_status": "ACCORE_NOT_FOUND", "dwg_path": None, "dwg_lock_fallback": False, "dwg_sha256": None, "exit_code": None}
     dwg_target: Path | None = None
     for cand in dwg_candidates:
         try:
@@ -460,7 +734,7 @@ def save_and_audit_dwg_autocad(
                 "2018",
                 f'"{dwg_target}"',
                 "_.QUIT",
-                "_No",
+                "_Yes",
                 "",
             ]),
             encoding="utf-8",
@@ -470,9 +744,10 @@ def save_and_audit_dwg_autocad(
             capture_output=True, text=True, timeout=180,
         )
         out_clean = ((proc.stdout or "") + "\n" + (proc.stderr or "")).replace("\x00", "")
-        ok = ("Total errors found 0 fixed 0" in out_clean) and dwg_target.exists()
+        ok = (proc.returncode == 0) and ("Total errors found 0 fixed 0" in out_clean) and dwg_target.exists()
         return {
             "audit_status": "PASS_0_0" if ok else f"FAIL_RC_{proc.returncode}",
+            "exit_code": proc.returncode,
             "dwg_path": str(dwg_target) if dwg_target.exists() else None,
             "dwg_lock_fallback": bool(dwg_candidates and dwg_target != dwg_candidates[0]),
             "dwg_sha256": sha256_file(dwg_target) if dwg_target.exists() else None,
@@ -577,6 +852,75 @@ def _classify_lwpolyline_role(layer: str, prof: dict[str, Any]) -> str:
     return "UNCLASSIFIED"
 
 
+def _run_accore_immutable_dwg(
+    accore_exe: Path,
+    source_dwg: Path,
+    disposable_dwg: Path,
+    script_path: Path,
+    script_lines: Sequence[str],
+    output_dxf: Path,
+    ac_bin: str,
+    ac_env: dict[str, str],
+) -> tuple[subprocess.CompletedProcess[str], dict[str, Any], str]:
+    """Run accoreconsole on a writable disposable DWG copy with _.QUIT _Yes and verify full immutability."""
+    assert_no_source_path_alias([source_dwg], write_targets=[disposable_dwg, script_path, output_dxf])
+    if output_dxf.exists():
+        output_dxf.unlink()
+    shutil.copy2(source_dwg, disposable_dwg)
+    primary_before = sha256_file(source_dwg)
+    copy_before = sha256_file(disposable_dwg)
+    script_text = "\n".join(script_lines) + "\n"
+    script_path.write_text(script_text, encoding="utf-8")
+    proc = subprocess.run(
+        [str(accore_exe), "/i", str(disposable_dwg), "/s", str(script_path), "/l", "en-US"],
+        capture_output=True, text=True, timeout=180, cwd=ac_bin, env=ac_env,
+    )
+    copy_after = sha256_file(disposable_dwg) if disposable_dwg.exists() else None
+    primary_after = sha256_file(source_dwg) if source_dwg.exists() else None
+    input_immutable = bool(
+        copy_before
+        and copy_after == copy_before
+        and primary_after == primary_before == copy_before
+    )
+    out_txt = ((proc.stdout or "") + "\n" + (proc.stderr or "")).replace("\x00", "")
+    receipt: dict[str, Any] = {
+        "accore_exe": str(accore_exe),
+        "autocad_version": accore_exe.parent.name,
+        "disposable_input_dwg": str(disposable_dwg),
+        "primary_dwg_sha256_before": primary_before,
+        "primary_dwg_sha256_after": primary_after,
+        "input_sha256": copy_before,
+        "input_sha256_after": copy_after,
+        "read_only_mask_used": False,
+        "input_immutable": input_immutable,
+        "input_mutation_status": "INPUT_IMMUTABLE_VERIFIED" if input_immutable else "INPUT_MUTATED",
+        "command_script": list(script_lines),
+        "output_dxf": str(output_dxf),
+        "output_sha256": sha256_file(output_dxf) if output_dxf.exists() else None,
+        "exit_code": proc.returncode,
+    }
+    return proc, receipt, out_txt
+
+
+def _receipt_input_immutable(receipt: dict[str, Any] | None) -> bool:
+    """Return True only when native receipt proves both primary and disposable DWG remained immutable."""
+    if not isinstance(receipt, dict):
+        return False
+    if receipt.get("read_only_mask_used", False) is not False:
+        return False
+    if receipt.get("input_mutation_status") != "INPUT_IMMUTABLE_VERIFIED":
+        return False
+    pb = receipt.get("primary_dwg_sha256_before")
+    pa = receipt.get("primary_dwg_sha256_after")
+    b = receipt.get("input_sha256")
+    a = receipt.get("input_sha256_after")
+    return bool(
+        receipt.get("input_immutable") is True
+        and pb and pa and b and a
+        and pb == pa == b == a
+    )
+
+
 def run_universal_cad_gates(
     dxf_path: Path,
     dwg_path: Path | None = None,
@@ -641,85 +985,97 @@ def run_universal_cad_gates(
     audit_rt_status = "NOT RUN"
     rt_receipt: dict[str, Any] | None = None
     live_receipt: dict[str, Any] | None = None
+    p1: subprocess.CompletedProcess[str] | None = None
+    p2: subprocess.CompletedProcess[str] | None = None
 
     if dwg_path is not None and not skip_autocad:
         if not accore_exe.exists():
             audit_rt_status = "FAIL_ACCORE_NOT_FOUND"
         else:
+            dxf_in_sha = sha256_file(dxf_path) if dxf_path.exists() else ""
             dwg_in_sha = sha256_file(dwg_path) if dwg_path.exists() else None
+            fab_layer_set = set(prof.get("closed_fabrication_contour_layers") or ())
             with tempfile.TemporaryDirectory() as td_fallback:
                 work_dir = scratch_dir if scratch_dir is not None else Path(td_fallback)
-                work_dir.mkdir(parents=True, exist_ok=True)
                 copy_dwg = work_dir / f"ro_{dwg_path.name}"
-                shutil.copy2(dwg_path, copy_dwg)
                 rt_dxf = work_dir / f"{dwg_path.stem}_GATE_RT.dxf"
-                if rt_dxf.exists():
-                    rt_dxf.unlink()
                 scr1 = work_dir / "gate_dxfout.scr"
-                scr1_txt = f"_.AUDIT\n_No\n_DXFOUT\n{rt_dxf}\n16\n_.QUIT\n_No\n"
-                scr1.write_text(scr1_txt, encoding="utf-8")
+                live_dwg = work_dir / f"live_{dwg_path.name}"
+                live_dxf = work_dir / f"{dwg_path.stem}_LIVE_DIM_RT.dxf"
+                scr2 = work_dir / "gate_live_dim.scr"
+                guard_sources = list(source_files or []) + [dxf_path, dwg_path]
+                assert_no_source_path_alias(
+                    guard_sources,
+                    write_targets=[copy_dwg, rt_dxf, scr1, live_dwg, live_dxf, scr2, work_dir / "console_g04.txt", work_dir / "console_g05.txt", work_dir / "receipt.json"],
+                    write_dirs=[work_dir] if scratch_dir is not None else (),
+                )
+                work_dir.mkdir(parents=True, exist_ok=True)
                 ac_env = os.environ.copy()
                 ac_bin = str(accore_exe.parent)
                 ac_env["PATH"] = ac_bin + os.pathsep + ac_env.get("PATH", "")
-                p1 = subprocess.run(
-                    [str(accore_exe), "/i", str(copy_dwg), "/s", str(scr1), "/l", "en-US"],
-                    capture_output=True, text=True, timeout=180, cwd=ac_bin, env=ac_env,
+
+                scr1_cmds = ["_.AUDIT", "_No", "_DXFOUT", str(rt_dxf), "16", "_.QUIT", "_Yes"]
+                p1, rt_receipt, out1 = _run_accore_immutable_dwg(
+                    accore_exe, dwg_path, copy_dwg, scr1, scr1_cmds, rt_dxf, ac_bin, ac_env
                 )
-                out1 = ((p1.stdout or "") + "\n" + (p1.stderr or "")).replace("\x00", "")
-                audit_ok = ("Total errors found 0 fixed 0" in out1) and rt_dxf.exists()
-                audit_rt_status = "PASS_0_0" if audit_ok else f"FAIL_RC_{p1.returncode}"
-                rt_receipt = {
-                    "accore_exe": str(accore_exe),
-                    "autocad_version": accore_exe.parent.name,
-                    "disposable_input_dwg": str(copy_dwg),
-                    "input_sha256": dwg_in_sha,
-                    "command_script": scr1_txt.strip().splitlines(),
-                    "output_dxf": str(rt_dxf),
-                    "output_sha256": sha256_file(rt_dxf) if rt_dxf.exists() else None,
-                    "exit_code": p1.returncode,
-                    "cleanup_status": "TEMP_AUTO" if scratch_dir is None else "SCRATCH_RETAINED",
-                }
+                rt_receipt["cleanup_status"] = "TEMP_AUTO" if scratch_dir is None else "SCRATCH_RETAINED"
                 if scratch_dir is not None:
                     log1 = work_dir / "console_g05.txt"
                     log1.write_text(out1, encoding="utf-8")
                     rt_receipt["console_log"] = str(log1)
                 if rt_dxf.exists():
                     rt_doc = ezdxf.readfile(rt_dxf)
+                    rt_receipt["reconciliation"] = reconcile_native_dxf_docs(
+                        doc,
+                        rt_doc,
+                        fab_layers=fab_layer_set,
+                        expected_dim_delta=0,
+                        source_dxf_sha256=dxf_in_sha,
+                        dwg_input_sha256=str(rt_receipt.get("input_sha256") or dwg_in_sha or ""),
+                        output_dxf_sha256=str(rt_receipt.get("output_sha256") or ""),
+                    )
+                if not _receipt_input_immutable(rt_receipt):
+                    audit_rt_status = "FAIL_INPUT_MUTATED"
+                elif p1.returncode != 0:
+                    audit_rt_status = f"FAIL_RC_{p1.returncode}"
+                else:
+                    audit_ok = (
+                        ("Total errors found 0 fixed 0" in out1)
+                        and rt_dxf.exists()
+                        and bool(rt_receipt.get("output_sha256"))
+                        and _receipt_native_execution_ok(rt_receipt, require_reconciliation=True, expect_live_dim_delta=0)
+                    )
+                    audit_rt_status = "PASS_0_0" if audit_ok else f"FAIL_AUDIT_RC_{p1.returncode}"
 
-                live_dwg = work_dir / f"live_{dwg_path.name}"
-                shutil.copy2(dwg_path, live_dwg)
-                live_dxf = work_dir / f"{dwg_path.stem}_LIVE_DIM_RT.dxf"
-                if live_dxf.exists():
-                    live_dxf.unlink()
-                scr2 = work_dir / "gate_live_dim.scr"
-                scr2_cmds = ["_.DIMLINEAR", "0,-45000", "1000,-45000", "500,-44600", "_DXFOUT", str(live_dxf), "16", "_.QUIT", "_No"]
-                scr2.write_text("\n".join(scr2_cmds) + "\n", encoding="utf-8")
-                p2 = subprocess.run(
-                    [str(accore_exe), "/i", str(live_dwg), "/s", str(scr2), "/l", "en-US"],
-                    capture_output=True, text=True, timeout=180, cwd=ac_bin, env=ac_env,
+                scr2_cmds = ["_.DIMLINEAR", "0,-45000", "1000,-45000", "500,-44600", "_DXFOUT", str(live_dxf), "16", "_.QUIT", "_Yes"]
+                p2, live_receipt, out2 = _run_accore_immutable_dwg(
+                    accore_exe, dwg_path, live_dwg, scr2, scr2_cmds, live_dxf, ac_bin, ac_env
                 )
-                out2 = ((p2.stdout or "") + "\n" + (p2.stderr or "")).replace("\x00", "")
-                live_receipt = {
-                    "accore_exe": str(accore_exe),
-                    "autocad_version": accore_exe.parent.name,
-                    "disposable_input_dwg": str(live_dwg),
-                    "input_sha256": dwg_in_sha,
-                    "command_script": scr2_cmds,
-                    "output_dxf": str(live_dxf),
-                    "output_sha256": sha256_file(live_dxf) if live_dxf.exists() else None,
-                    "exit_code": p2.returncode,
-                    "cleanup_status": "TEMP_AUTO" if scratch_dir is None else "SCRATCH_RETAINED",
-                }
+                live_receipt["cleanup_status"] = "TEMP_AUTO" if scratch_dir is None else "SCRATCH_RETAINED"
                 if scratch_dir is not None:
                     log2 = work_dir / "console_g04.txt"
                     log2.write_text(out2, encoding="utf-8")
                     live_receipt["console_log"] = str(log2)
+                if live_dxf.exists():
+                    live_doc = ezdxf.readfile(live_dxf)
+                    live_receipt["reconciliation"] = reconcile_native_dxf_docs(
+                        rt_doc or doc,
+                        live_doc,
+                        fab_layers=fab_layer_set,
+                        expected_dim_delta=1,
+                        source_dxf_sha256=dxf_in_sha,
+                        dwg_input_sha256=str(live_receipt.get("input_sha256") or dwg_in_sha or ""),
+                        output_dxf_sha256=str(live_receipt.get("output_sha256") or ""),
+                        peer_audit_output_sha256=str(rt_receipt.get("output_sha256") or ""),
+                        require_distinct_from_audit=True,
+                    )
+                if scratch_dir is not None:
                     (work_dir / "receipt.json").write_text(
                         json.dumps(
                             {
                                 "profile_id": profile_id,
                                 "dxf_path": str(dxf_path),
-                                "dxf_sha256": sha256_file(dxf_path) if dxf_path.exists() else None,
+                                "dxf_sha256": dxf_in_sha or None,
                                 "dwg_path": str(dwg_path),
                                 "dwg_sha256": dwg_in_sha,
                                 "g05_audit_dxfout": rt_receipt,
@@ -730,8 +1086,6 @@ def run_universal_cad_gates(
                         ),
                         encoding="utf-8",
                     )
-                if live_dxf.exists():
-                    live_doc = ezdxf.readfile(live_dxf)
 
     def _check_header(target_doc: ezdxf.document.Drawing) -> dict[str, Any]:
         exp = dict(prof.get("header_expectations") or {})
@@ -892,7 +1246,12 @@ def run_universal_cad_gates(
                         and live_info["solid_arrow_count"] >= 2
                         and live_info["solid_arrow_colors"] == [int(live_exp["arrow_color"])]
                     )
-                g04_ok = base_live_ok
+                g04_ok = (
+                    base_live_ok
+                    and _receipt_native_execution_ok(live_receipt, require_reconciliation=True, expect_live_dim_delta=1)
+                    and (p2 is not None and p2.returncode == 0)
+                    and (rt_receipt is not None and live_receipt is not None and live_receipt.get("input_sha256") == rt_receipt.get("input_sha256"))
+                )
         g04 = {"status": "PASS" if g04_ok else "FAIL", **live_info, "native_receipt": live_receipt}
 
     # G05: UTF-8 Preservation & Native AutoCAD AUDIT (explicitly separates DXF UTF-8 from native AUDIT)
@@ -918,7 +1277,14 @@ def run_universal_cad_gates(
                     s = e.dxf.text if e.dxftype() == "TEXT" else (e.plain_text() if hasattr(e, "plain_text") else "")
                     if "?" in s:
                         q_hits_rt.append(s)
-        g05_ok = (audit_rt_status == "PASS_0_0") and (rt_doc is not None) and len(q_hits_local) == 0 and len(q_hits_rt) == 0
+        g05_ok = (
+            (audit_rt_status == "PASS_0_0")
+            and _receipt_native_execution_ok(rt_receipt, require_reconciliation=True, expect_live_dim_delta=0)
+            and (p1 is not None and p1.returncode == 0)
+            and (rt_doc is not None)
+            and len(q_hits_local) == 0
+            and len(q_hits_rt) == 0
+        )
         g05 = {
             "status": "PASS" if g05_ok else "FAIL",
             "dxf_utf8_status": "PASS" if len(q_hits_local) == 0 else "FAIL",
