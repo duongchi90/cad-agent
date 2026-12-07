@@ -33,6 +33,7 @@ EXPECTED_FILE_IPC_COMMANDS = {
     "block-get-attributes",
     "block-update-attribute",
     "entity-get",
+    "entity-get-many",
     "entity-erase",
     "create-line",
     "create-circle",
@@ -310,6 +311,64 @@ def test_file_ipc_dispatch_binds_request_filename_payload_and_result_identity(tm
     assert observed["claim"]
     assert not list(tmp_path.glob("autocad_mcp_cmd_*.json"))
     assert not list(tmp_path.glob("autocad_mcp_result_*.json"))
+
+
+def test_file_ipc_entity_get_many_dispatches_one_bounded_claim_bound_request(
+    tmp_path: Path,
+) -> None:
+    observed: dict[str, object] = {}
+
+    def trigger() -> None:
+        request_path = next(tmp_path.glob("autocad_mcp_cmd_*.json"))
+        request = json.loads(request_path.read_text(encoding="utf-8"))
+        observed["command"] = request["command"]
+        observed["entity_ids"] = request["params"]["entity_ids"]
+        result_path = tmp_path / f"autocad_mcp_result_{request['request_id']}.json"
+        result_path.write_text(
+            json.dumps(
+                {
+                    "request_id": request["request_id"],
+                    "claim": request["claim"],
+                    "ok": True,
+                    "payload": {
+                        "entities": [
+                            {"handle": "20", "type": "LINE", "layer": "0"},
+                            {"handle": "10", "type": "LINE", "layer": "0"},
+                        ]
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    client = FileIPCLiveMCPClient(
+        ipc_dir=str(tmp_path),
+        trigger=trigger,
+        legacy_fixture_mode=False,
+        timeout_s=0.2,
+        poll_interval_s=0.001,
+    )
+    assert client.entity_get_many(["10", "20"]) == [
+        {"handle": "20", "type": "LINE", "layer": "0"},
+        {"handle": "10", "type": "LINE", "layer": "0"},
+    ]
+    assert observed == {"command": "entity-get-many", "entity_ids": ["10", "20"]}
+
+
+def test_dispatcher_rejects_any_malformed_or_duplicate_batch_handle() -> None:
+    source = _dispatcher_source().casefold()
+    helper_start = source.index("(defun mcp-valid-entity-id-array-p")
+    helper_end = source.index("\n(defun ", helper_start + 8)
+    helper = source[helper_start:helper_end]
+    handler_start = source.index("(defun mcp-op-entity-get-many")
+    handler_end = source.index("\n(defun ", handler_start + 8)
+    handler = source[handler_start:handler_end]
+
+    assert "mcp-json-array-p" in helper
+    assert "mcp-valid-handle-p" in helper
+    assert "strcase" in helper
+    assert "member" in helper
+    assert "mcp-valid-entity-id-array-p entity-ids" in handler
 
 
 def test_file_ipc_dispatch_exposes_privacy_safe_terminal_exchange_evidence(

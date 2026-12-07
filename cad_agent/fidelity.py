@@ -33,7 +33,7 @@ from primitive_ir_lib.text_extraction import detect_text_candidate_rois, extract
 from primitive_ir_lib.table_extraction import build_cells, detect_grid
 from primitive_ir_lib.view_calibration import detect_view_candidates
 from dxf_builder_lib._dxf_snapshot import StyleRecordKey, read_dxf_snapshot
-from dxf_builder_lib.builder import _UNICODE_TEXT_STYLE, _ensure_unicode_text_style
+from dxf_builder_lib.builder import _UNICODE_TEXT_FONT, _UNICODE_TEXT_STYLE, _ensure_unicode_text_style
 
 from .file_integrity import FileIdentityError, assert_path_identity, open_bound_file, pin_directory_chain
 from .manifest import ManifestError, sha256_file, verify_source, write_manifest
@@ -748,48 +748,53 @@ def _fidelity_point_in_region(
     )
 
 
-def _fidelity_extended_style_definition(
+def _fidelity_style_definition(
     style: Any, *, output_encoding: str, repeated_style_records: Collection[StyleRecordKey],
 ) -> tuple[dict[str, Any], list[tuple[int, Any]]] | None:
     if style is None:
         return None
     style_key = style.doc.styles.key(style.dxf.name)
-    if ("handle", style.dxf.handle) in repeated_style_records or ("name", style_key) in repeated_style_records:
+    record_keys = [("name", style_key)]
+    if style.dxf.handle:
+        record_keys.append(("handle", style.dxf.handle))
+    if any(key in repeated_style_records for key in record_keys):
         raise FidelityError("Repeated ACAD font declarations in Fidelity STYLE.")
-    if not style.has_extended_font_data:
-        return None
-    tags = [(tag.code, tag.value) for tag in style.get_xdata("ACAD")]
-    if (
-        len(tags) != 2
-        or tags[0][0] != 1000
-        or not isinstance(tags[0][1], str)
-        or not tags[0][1].strip()
-        or any(char in tags[0][1] for char in "\r\n\0")
-        or tags[1][0] != 1071
-        or type(tags[1][1]) is not int
-        or not -(2**31) <= tags[1][1] < 2**31
-    ):
-        raise FidelityError("Malformed extended font data in Fidelity STYLE.")
+    if any(("flags", key[1]) in repeated_style_records for key in record_keys):
+        raise FidelityError("Conflicting group 70 declarations in Fidelity STYLE.")
+    tags: list[tuple[int, Any]] = []
+    if style.has_extended_font_data:
+        tags = [(tag.code, tag.value) for tag in style.get_xdata("ACAD")]
+        if (
+            len(tags) != 2
+            or tags[0][0] != 1000
+            or not isinstance(tags[0][1], str)
+            or not tags[0][1].strip()
+            or any(char in tags[0][1] for char in "\r\n\0")
+            or tags[1][0] != 1071
+            or type(tags[1][1]) is not int
+            or not -(2**31) <= tags[1][1] < 2**31
+        ):
+            raise FidelityError("Malformed extended font data in Fidelity STYLE.")
 
-    try:
-        family_bytes = tags[0][1].encode(output_encoding)
-    except UnicodeEncodeError as exc:
-        raise FidelityError("Fidelity STYLE font family cannot be preserved in the target DXF encoding.") from exc
-    if len(family_bytes) > 255:
-        raise FidelityError("Fidelity STYLE font family exceeds the DXF group-1000 limit of 255 encoded bytes.")
+        try:
+            family_bytes = tags[0][1].encode(output_encoding)
+        except UnicodeEncodeError as exc:
+            raise FidelityError("Fidelity STYLE font family cannot be preserved in the target DXF encoding.") from exc
+        if len(family_bytes) > 255:
+            raise FidelityError("Fidelity STYLE font family exceeds the DXF group-1000 limit of 255 encoded bytes.")
 
     dxf = style.dxf
-    # STYLE flags 4 and 64 mean vertical text and referenced, respectively.
-    # Shape and xref records cannot be copied as standalone text styles.
+    # STYLE flag 4 means vertical text. Referenced STYLE flag 64 requires its
+    # external font relationship and cannot be copied as a standalone style.
     if (
-        dxf.flags & ~(4 | 64)
+        dxf.flags & ~4
         or dxf.generation_flags & ~(2 | 4)
         or not all(math.isfinite(value) for value in (dxf.height, dxf.width, dxf.oblique))
         or dxf.height < 0
         or dxf.width <= 0
         or any(char in filename for filename in (dxf.font, dxf.bigfont) for char in "\r\n\0")
     ):
-        raise FidelityError("Unsupported render fields in extended Fidelity STYLE.")
+        raise FidelityError("Unsupported render fields in Fidelity STYLE.")
     try:
         dxf.font.encode(output_encoding)
         dxf.bigfont.encode(output_encoding)
@@ -810,44 +815,63 @@ def _fidelity_extended_style_definition(
 def _copy_fidelity_text_style(
     source_document: Any,
     target_document: Any,
-    name: str,
+    name: str | None,
     *,
     source_repeated_styles: Collection[StyleRecordKey],
     target_repeated_styles: Collection[StyleRecordKey] = (),
 ) -> str:
-    target_name = name or _UNICODE_TEXT_STYLE
-    target_style = target_document.styles.get(target_name) if target_name in target_document.styles else None
-    target_definition = _fidelity_extended_style_definition(
-        target_style,
-        output_encoding=target_document.output_encoding,
-        repeated_style_records=target_repeated_styles,
-    )
-    if not name:
-        if target_definition is not None:
-            raise FidelityError("Extended Fidelity STYLE conflicts with the Unicode text fallback.")
+    def target_definition_for(style_name: str) -> tuple[dict[str, Any], list[tuple[int, Any]]] | None:
+        if style_name not in target_document.styles:
+            return None
+        return _fidelity_style_definition(
+            target_document.styles.get(style_name),
+            output_encoding=target_document.output_encoding,
+            repeated_style_records=target_repeated_styles,
+        )
+
+    if name == "":
+        target_definition = target_definition_for(_UNICODE_TEXT_STYLE)
+        if target_definition is not None and target_definition != ({
+            "font": _UNICODE_TEXT_FONT,
+            "bigfont": "",
+            "flags": 0,
+            "height": 0.0,
+            "width": 1.0,
+            "oblique": 0.0,
+            "generation_flags": 0,
+        }, []):
+            raise FidelityError("Conflicting Unicode fallback Fidelity STYLE definition.")
         return _ensure_unicode_text_style(target_document)
 
-    source_style = source_document.styles.get(name) if name in source_document.styles else None
-    source_definition = _fidelity_extended_style_definition(
+    source_name = name if name is not None else "Standard"
+    source_style = source_document.styles.get(source_name) if source_name in source_document.styles else None
+    source_definition = _fidelity_style_definition(
         source_style,
         output_encoding=target_document.output_encoding,
         repeated_style_records=source_repeated_styles,
     )
-    if target_style is not None:
+    if source_definition is None:
+        raise FidelityError(f"Source Fidelity STYLE {source_name!r} is missing.")
+
+    target_name = source_name
+    target_definition = target_definition_for(target_name)
+    if name is None and target_definition is not None and source_definition != target_definition:
+        fingerprint = hashlib.sha256(
+            json.dumps(source_definition, sort_keys=True, ensure_ascii=True).encode("ascii")
+        ).hexdigest()[:16]
+        target_name = f"FIDELITY_SOURCE_STANDARD_{fingerprint}"
+        target_definition = target_definition_for(target_name)
+    if target_definition is not None:
         if source_definition != target_definition:
             raise FidelityError("Conflicting Fidelity STYLE definitions for the same name.")
-        return name
-
-    if source_definition is None:
-        source_style = source_document.styles.get(name)
-        target_document.styles.add(name, font=str(source_style.dxf.get("font", "Arial.ttf")))
-        return name
+        return target_name
 
     attributes, tags = source_definition
     font = attributes.pop("font")
-    target_style = target_document.styles.add(name, font=font, dxfattribs=attributes)
-    target_style.set_xdata("ACAD", tags)
-    return name
+    target_style = target_document.styles.add(target_name, font=font, dxfattribs=attributes)
+    if tags:
+        target_style.set_xdata("ACAD", tags)
+    return target_name
 
 
 def _copy_fidelity_linetype(source_document: Any, target_document: Any, name: str) -> None:
@@ -937,7 +961,8 @@ def _merge_fidelity_owner_output_into_region(
             if not _fidelity_point_in_region(insert, offset_x, offset_y, region, page, height_px, tolerance):
                 continue
             style = _copy_fidelity_text_style(
-                source_document, target_document, str(entity.dxf.get("style", "")),
+                source_document, target_document,
+                str(entity.dxf.style) if entity.dxf.hasattr("style") else None,
                 source_repeated_styles=source_repeated_styles,
                 target_repeated_styles=target_repeated_styles,
             )
@@ -6896,7 +6921,8 @@ def run_fidelity_compose(source: Path, output_root: Path, manifest: dict[str, An
         source_repeated_styles: set[StyleRecordKey],
     ) -> None:
         style = _copy_fidelity_text_style(
-            source_document, composed, str(entity.dxf.get("style", "")),
+            source_document, composed,
+            str(entity.dxf.style) if entity.dxf.hasattr("style") else None,
             source_repeated_styles=source_repeated_styles,
         )
         if entity.dxftype() == "TEXT":

@@ -5014,6 +5014,125 @@ def test_fidelity_text_style_preserves_extended_font_after_reopen(tmp_path: Path
 
 
 @pytest.mark.parametrize("route", ["handoff", "compose"])
+def test_fidelity_handoff_preserves_plain_style_dimensions(tmp_path: Path, route: str) -> None:
+    source, output, manifest, approval = _style_transfer_page(tmp_path)
+    owner = _style_transfer_owner(output, manifest, approval, "LegacyTest", extended=False)
+    document = ezdxf.readfile(owner)
+    document.styles.get("LegacyTest").dxf.width = 0.8
+    document.styles.get("LegacyTest").dxf.height = 4.0
+    document.saveas(owner)
+    report_path = owner.parent / "report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["output_dxf_sha256"] = fidelity_module.sha256_file(owner)
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+
+    run_fidelity_semantic_region_handoff(source, output, manifest, approval, workspace_root=Path.cwd())
+    published = _style_transfer_candidate(output, "second")
+    if route == "compose":
+        published = run_fidelity_compose(source, output, manifest, approval, workspace_root=Path.cwd()) / "layout.dxf"
+    result = ezdxf.readfile(published)
+    style = result.styles.get("LegacyTest")
+    assert style.dxf.width == pytest.approx(0.8)
+    assert style.dxf.height == pytest.approx(4.0)
+
+
+@pytest.mark.parametrize("route", ["handoff", "compose"])
+def test_fidelity_handoff_preserves_implicit_standard_font(tmp_path: Path, route: str) -> None:
+    source, output, manifest, approval = _style_transfer_page(tmp_path)
+    owner = _style_transfer_owner(output, manifest, approval, "LegacyTest", extended=False)
+    document = ezdxf.readfile(owner)
+    standard = document.styles.get("Standard")
+    standard.dxf.font = "times.ttf"
+    standard.dxf.width = 0.8
+    standard.dxf.height = 4.0
+    position = next(entity.dxf.insert for entity in document.modelspace().query("TEXT"))
+    implicit = document.modelspace().add_mtext("IMPLICIT STANDARD", dxfattribs={"insert": position})
+    implicit.dxf.discard("style")
+    document.saveas(owner)
+    report_path = owner.parent / "report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["output_dxf_sha256"] = fidelity_module.sha256_file(owner)
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+
+    run_fidelity_semantic_region_handoff(source, output, manifest, approval, workspace_root=Path.cwd())
+
+    published = _style_transfer_candidate(output, "second")
+    if route == "compose":
+        published = run_fidelity_compose(source, output, manifest, approval, workspace_root=Path.cwd()) / "layout.dxf"
+    result = ezdxf.readfile(published)
+    transferred = next(entity for entity in result.modelspace().query("MTEXT") if entity.text == "IMPLICIT STANDARD")
+    style = result.styles.get(transferred.dxf.style)
+    assert style.dxf.font == "times.ttf"
+    assert style.dxf.width == pytest.approx(0.8)
+    assert style.dxf.height == pytest.approx(4.0)
+    assert transferred.dxf.style.startswith("FIDELITY_SOURCE_STANDARD_")
+    assert result.styles.get("Standard").dxf.font == "txt"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("font", "other.shx"), ("bigfont", "other-big.shx"), ("width", 0.7),
+    ("height", 3.0), ("oblique", 10.0), ("generation_flags", 2),
+])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_fidelity_plain_style_conflicts_leave_candidates_unchanged(
+    tmp_path: Path, field: str, value: Any, reverse: bool,
+) -> None:
+    source, output, manifest, approval = _style_transfer_page(tmp_path)
+    candidates = [_style_transfer_candidate(output, region) for region in ("first", "second")]
+    for index, candidate in enumerate(candidates):
+        document = ezdxf.readfile(candidate)
+        _style_transfer_add_text(document, "LegacyTest" if index == 0 else "LEGACYTEST", "ROW", (5, 5))
+        if (index == 1) != reverse:
+            document.styles.get("LegacyTest").dxf.set(field, value)
+        document.saveas(candidate)
+    before = [fidelity_module.sha256_file(path) for path in candidates]
+    with pytest.raises(FidelityError, match="STYLE"):
+        run_fidelity_compose(source, output, manifest, approval, workspace_root=Path.cwd())
+    assert [fidelity_module.sha256_file(path) for path in candidates] == before
+    assert not (output / "reconstruction_pages" / "page_01").exists()
+
+
+def test_fidelity_inherited_style_alias_reuses_and_rejects_collisions() -> None:
+    source = ezdxf.new("R2010")
+    target = ezdxf.new("R2010")
+    copy = fidelity_module._copy_fidelity_text_style
+    assert copy(source, target, None, source_repeated_styles=()) == "Standard"
+    source.styles.get("Standard").dxf.font = "times.ttf"
+    alias = copy(source, target, None, source_repeated_styles=())
+    assert copy(source, target, None, source_repeated_styles=()) == alias
+    assert target.styles.get("Standard").dxf.font == "txt"
+    with pytest.raises(FidelityError, match="STYLE"):
+        copy(source, target, "Standard", source_repeated_styles=())
+    target.styles.get(alias).dxf.width = 0.7
+    with pytest.raises(FidelityError, match="STYLE"):
+        copy(source, target, None, source_repeated_styles=())
+
+
+def test_fidelity_rejects_referenced_style_flag_before_publication(tmp_path: Path) -> None:
+    source = ezdxf.new("R2010")
+    source_style = source.styles.add("ReferencedStyle", font="times.ttf")
+    source_style.dxf.flags = 64
+    target = ezdxf.new("R2010")
+
+    with pytest.raises(FidelityError, match="STYLE"):
+        fidelity_module._copy_fidelity_text_style(
+            source, target, "ReferencedStyle", source_repeated_styles=(),
+        )
+    assert "ReferencedStyle" not in target.styles
+    assert not (tmp_path / "style-flag-64.dxf").exists()
+
+
+@pytest.mark.parametrize("field,value", [("font", "other.shx"), ("width", 0.7), ("height", 4.0)])
+def test_fidelity_explicit_empty_style_rejects_plain_fallback_conflict(field: str, value: Any) -> None:
+    source = ezdxf.new("R2010")
+    target = ezdxf.new("R2010")
+    fidelity_module._ensure_unicode_text_style(target)
+    target.styles.get("VN_UNICODE").dxf.set(field, value)
+    with pytest.raises(FidelityError, match="STYLE"):
+        fidelity_module._copy_fidelity_text_style(source, target, "", source_repeated_styles=())
+
+
+@pytest.mark.parametrize("route", ["handoff", "compose"])
 @pytest.mark.parametrize("field", ["font", "bigfont"])
 @pytest.mark.parametrize("valid_utf8", [False, True], ids=["malformed", "unicode"])
 def test_fidelity_extended_style_requires_encodable_filenames(
@@ -5163,6 +5282,39 @@ def test_fidelity_style_snapshot_preserves_encoding_and_binds_repeated_records(
     assert path.read_bytes() == updated
 
 
+@pytest.mark.parametrize("flag_values", [(64, 0), (0, 64)])
+def test_fidelity_style_snapshot_rejects_conflicting_group70_flags(
+    tmp_path: Path, flag_values: tuple[int, int],
+) -> None:
+    path = tmp_path / "style-conflicting-flags.dxf"
+    document = ezdxf.new("R2010")
+    document.styles.add("LegacyTest", font="Arial.ttf")
+    document.saveas(path, fmt="asc")
+    original = path.read_bytes()
+    newline = b"\r\n" if b"\r\n" in original else b"\n"
+    needle = b"  2" + newline + b"LegacyTest" + newline + b" 70" + newline + b"0" + newline
+    replacement = (
+        b"  2" + newline + b"LegacyTest" + newline
+        + b" 70" + newline + str(flag_values[0]).encode("ascii") + newline
+        + b" 70" + newline + str(flag_values[1]).encode("ascii") + newline
+    )
+    assert original.count(needle) == 1
+    updated = original.replace(needle, replacement, 1)
+    path.write_bytes(updated)
+
+    snapshot, repeated = fidelity_module._read_fidelity_style_document(path)
+    style = snapshot.styles.get("LegacyTest")
+    assert style.dxf.flags == flag_values[1]
+    assert ("flags", style.dxf.handle) in repeated
+
+    target = ezdxf.new("R2010")
+    with pytest.raises(FidelityError, match="STYLE"):
+        fidelity_module._copy_fidelity_text_style(
+            snapshot, target, "LegacyTest", source_repeated_styles=repeated,
+        )
+    assert "LegacyTest" not in target.styles
+
+
 @pytest.mark.parametrize("location", ["handoff-owner", "handoff-target", "compose", "unused"])
 @pytest.mark.parametrize(("padded_marker", "whitespace"), [
     ("", ""), ("STYLE", " "), ("STYLE", "\t"),
@@ -5291,18 +5443,15 @@ def test_fidelity_text_style_compose_checks_matching_style_definitions(
             style.dxf.font = "other.shx"
         document.saveas(candidate)
 
-    if variant in {"equal", "plain"}:
+    if variant == "equal":
         composed = run_fidelity_compose(source, output, manifest, approval, workspace_root=Path.cwd())
         result = ezdxf.readfile(composed / "layout.dxf")
         assert len([style for style in result.styles if style.dxf.name.lower() == "legacytest"]) == 1
         assert {entity.dxf.style for entity in result.modelspace().query("TEXT")} == {"LegacyTest", "LEGACYTEST"}
         style = result.styles.get("LegacyTest")
-        if variant == "equal":
-            assert [(tag.code, tag.value) for tag in style.get_xdata("ACAD")] == [
-                (1000, ".VnAvant"), (1071, 1048610),
-            ]
-        else:
-            assert style.dxf.font == "Arial.ttf"
+        assert [(tag.code, tag.value) for tag in style.get_xdata("ACAD")] == [
+            (1000, ".VnAvant"), (1071, 1048610),
+        ]
         return
 
     before = [fidelity_module.sha256_file(path) for path in candidates]

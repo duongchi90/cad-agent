@@ -341,6 +341,8 @@ def _review_dxf_loaded(
     strict_primitive_inventory: bool = False,
 ) -> ReviewResult:
     """Run the legacy semantic/graphics review on an already loaded document."""
+    from ._dxf_snapshot import measure_dimension_geometry
+
     db = doc.entitydb
 
     mismatches: List[str] = []
@@ -528,7 +530,7 @@ def _review_dxf_loaded(
                 f"{validation_id}: expected layer {expected['layer']!r}, "
                 f"actual {entity.dxf.layer!r}"
             )
-        measurement = float(entity.get_measurement())
+        measurement = measure_dimension_geometry(entity)
         dimension_measurement_by_id[validation_id] = measurement
         if not _scalar_matches(
             measurement, float(expected["measurement"]), tolerance_mm,
